@@ -1,6 +1,8 @@
 use super::{
-    err_resp, require_admin, ChmodRequest, PathQuery, ReadPathQuery, SinglePathRequest,
-    UploadDirQuery, WriteFileRequest,
+    err_resp, require_admin, BatchCompressRequest, BatchDeleteRequest, ChmodRequest,
+    CopyMoveRequest, DeleteFileRequest, FileSearchQuery, PathQuery, ReadPathQuery,
+    RemoteDownloadRequest, RenameFileRequest, SinglePathRequest, TrashIdRequest, UploadDirQuery,
+    WriteFileRequest,
 };
 use crate::modules::files;
 use crate::state::AppState;
@@ -105,23 +107,80 @@ pub(super) async fn files_delete(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     jar: CookieJar,
-    Json(payload): Json<SinglePathRequest>,
+    Json(payload): Json<DeleteFileRequest>,
 ) -> impl IntoResponse {
     let claims = match require_admin(&jar, &state) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let target = payload.path.clone();
-    match tokio::task::spawn_blocking(move || files::delete_entry(&payload.path)).await {
-        Ok(Ok(removed)) => {
-            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "FILE_DELETE", &removed, "OK", "Dihapus");
-            Json(serde_json::json!({ "ok": true, "path": removed })).into_response()
+    let permanent = payload.permanent;
+    if permanent {
+        match tokio::task::spawn_blocking(move || files::delete_entry(&payload.path)).await {
+            Ok(Ok(removed)) => {
+                state.db.log_audit(
+                    &claims.sub,
+                    &addr.ip().to_string(),
+                    "FILE_DELETE_PERMANENT",
+                    &removed,
+                    "OK",
+                    "Dihapus permanen",
+                );
+                Json(serde_json::json!({ "ok": true, "path": removed, "trashed": false }))
+                    .into_response()
+            }
+            Ok(Err(e)) => {
+                state.db.log_audit(
+                    &claims.sub,
+                    &addr.ip().to_string(),
+                    "FILE_DELETE_PERMANENT",
+                    &target,
+                    "FAILED",
+                    &e,
+                );
+                err_resp(StatusCode::BAD_REQUEST, e)
+            }
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        Ok(Err(e)) => {
-            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "FILE_DELETE", &target, "FAILED", &e);
-            err_resp(StatusCode::BAD_REQUEST, e)
+    } else {
+        let db = state.db.clone();
+        let data_dir = state.config.data_dir.clone();
+        let user = claims.sub.clone();
+        match tokio::task::spawn_blocking(move || {
+            files::move_to_trash(&db, &data_dir, &payload.path, &user)
+        })
+        .await
+        {
+            Ok(Ok(item)) => {
+                state.db.log_audit(
+                    &claims.sub,
+                    &addr.ip().to_string(),
+                    "FILE_TRASH",
+                    &item.original_path,
+                    "OK",
+                    "Dipindahkan ke Recycle Bin",
+                );
+                Json(serde_json::json!({
+                    "ok": true,
+                    "path": item.original_path,
+                    "trashed": true,
+                    "item": item
+                }))
+                .into_response()
+            }
+            Ok(Err(e)) => {
+                state.db.log_audit(
+                    &claims.sub,
+                    &addr.ip().to_string(),
+                    "FILE_TRASH",
+                    &target,
+                    "FAILED",
+                    &e,
+                );
+                err_resp(StatusCode::BAD_REQUEST, e)
+            }
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -303,5 +362,380 @@ pub(super) async fn files_extract(
             Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn files_rename(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<RenameFileRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let target = payload.path.clone();
+    match tokio::task::spawn_blocking(move || files::rename_entry(&payload.path, &payload.new_name))
+        .await
+    {
+        Ok(Ok(new_path)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_RENAME",
+                &target,
+                "OK",
+                &format!("-> {}", new_path),
+            );
+            Json(serde_json::json!({ "ok": true, "path": new_path })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_copy(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<CopyMoveRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let dest = payload.dest_dir.clone();
+    match tokio::task::spawn_blocking(move || files::copy_entries(&payload.paths, &payload.dest_dir))
+        .await
+    {
+        Ok(Ok(copied)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_COPY",
+                &dest,
+                "OK",
+                &format!("{} item disalin", copied.len()),
+            );
+            Json(serde_json::json!({ "ok": true, "paths": copied })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_move(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<CopyMoveRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let dest = payload.dest_dir.clone();
+    match tokio::task::spawn_blocking(move || files::move_entries(&payload.paths, &payload.dest_dir))
+        .await
+    {
+        Ok(Ok(moved)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_MOVE",
+                &dest,
+                "OK",
+                &format!("{} item dipindahkan", moved.len()),
+            );
+            Json(serde_json::json!({ "ok": true, "paths": moved })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_batch_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<BatchDeleteRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if payload.paths.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Daftar item kosong");
+    }
+    let db = state.db.clone();
+    let data_dir = state.config.data_dir.clone();
+    let user = claims.sub.clone();
+    let permanent = payload.permanent;
+    let paths = payload.paths;
+
+    match tokio::task::spawn_blocking(move || {
+        let mut deleted = Vec::new();
+        for p in &paths {
+            if permanent {
+                let rem = files::delete_entry(p)?;
+                deleted.push(rem);
+            } else {
+                let it = files::move_to_trash(&db, &data_dir, p, &user)?;
+                deleted.push(it.original_path);
+            }
+        }
+        Ok::<Vec<String>, String>(deleted)
+    })
+    .await
+    {
+        Ok(Ok(deleted)) => {
+            let action = if permanent {
+                "FILE_BATCH_DELETE_PERMANENT"
+            } else {
+                "FILE_BATCH_TRASH"
+            };
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                action,
+                "batch",
+                "OK",
+                &format!("{} item dihapus", deleted.len()),
+            );
+            Json(serde_json::json!({ "ok": true, "count": deleted.len(), "paths": deleted }))
+                .into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_batch_compress(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<BatchCompressRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match files::batch_compress(&payload.paths, payload.archive_name.as_deref()).await {
+        Ok(archive) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_BATCH_COMPRESS",
+                &archive,
+                "OK",
+                &format!("{} item dikompres", payload.paths.len()),
+            );
+            Json(serde_json::json!({ "ok": true, "archive": archive })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn files_dir_size(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<ReadPathQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(move || files::calc_dir_size(&q.path)).await {
+        Ok(Ok(info)) => Json(info).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_search(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<FileSearchQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(move || files::search_files(&q.dir, &q.q, q.content)).await {
+        Ok(Ok(results)) => Json(serde_json::json!({ "results": results })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_remote_download(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<RemoteDownloadRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let url = payload.url.clone();
+    match files::remote_download_file(&payload.dir, &payload.url, payload.filename.as_deref()).await {
+        Ok((saved_path, size)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_REMOTE_DOWNLOAD",
+                &saved_path,
+                "OK",
+                &format!("{} ({} bytes)", url, size),
+            );
+            Json(serde_json::json!({ "ok": true, "path": saved_path, "size_bytes": size }))
+                .into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_REMOTE_DOWNLOAD",
+                &url,
+                "FAILED",
+                &e,
+            );
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn files_preview(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<ReadPathQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let (canonical, mime, size) =
+        match tokio::task::spawn_blocking(move || files::prepare_preview_file(&q.path)).await {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(e)) => return err_resp(StatusCode::BAD_REQUEST, e),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+
+    let file = match tokio::fs::File::open(&canonical).await {
+        Ok(f) => f,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Gagal membuka file: {}", e)),
+    };
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+    let csp = if mime == "application/pdf" {
+        "default-src 'none'; frame-ancestors 'self'; object-src 'self'"
+    } else {
+        "default-src 'none'; frame-ancestors 'self'; sandbox"
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::X_FRAME_OPTIONS, "SAMEORIGIN".to_string()),
+            (header::CONTENT_SECURITY_POLICY, csp.to_string()),
+            (header::CONTENT_DISPOSITION, "inline".to_string()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub(super) async fn files_trash_list(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    match files::list_trash(&state.db) {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn files_trash_restore(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<TrashIdRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || files::restore_trash_item(&db, payload.id)).await {
+        Ok(Ok(restored_path)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_TRASH_RESTORE",
+                &restored_path,
+                "OK",
+                &format!("Item #{} dipulihkan", payload.id),
+            );
+            Json(serde_json::json!({ "ok": true, "path": restored_path })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_trash_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<TrashIdRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || files::delete_trash_item(&db, payload.id)).await {
+        Ok(Ok(removed)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_TRASH_DELETE",
+                &removed,
+                "OK",
+                &format!("Item #{} dihapus permanen", payload.id),
+            );
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn files_trash_empty(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let db = state.db.clone();
+    let data_dir = state.config.data_dir.clone();
+    match tokio::task::spawn_blocking(move || files::empty_trash(&db, &data_dir)).await {
+        Ok(Ok(count)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "FILE_TRASH_EMPTY",
+                "trash",
+                "OK",
+                &format!("{} item dikosongkan permanen", count),
+            );
+            Json(serde_json::json!({ "ok": true, "deleted": count })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

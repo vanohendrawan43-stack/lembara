@@ -15,6 +15,10 @@
   import AccountTab from './components/AccountTab.svelte';
   import WireGuardTab from './components/WireGuardTab.svelte';
   import LogsTab from './components/LogsTab.svelte';
+  import MetricsHistory from './components/MetricsHistory.svelte';
+  import TaskDrawer from './components/TaskDrawer.svelte';
+  import AppDaemonModal from './components/AppDaemonModal.svelte';
+  import TerminalDrawer from './components/TerminalDrawer.svelte';
 
   let authChecking = $state(true);
   let user = $state(null);
@@ -29,6 +33,12 @@
   let sidebarOpen = $state(false);
   let cmdOpen = $state(false);
   let cmdQuery = $state('');
+  let cmdEntities = $state([]);
+  let cmdEntitiesFetchedAt = 0;
+  let taskDrawerOpen = $state(false);
+  let termDrawerOpen = $state(false);
+  let theme = $state('dark');
+  let runningTasks = $state(0);
   let wsConnected = $state(false);
   let snap = $state(null);
   let openPorts = $state([]);
@@ -37,6 +47,9 @@
 
   // Services
   let servicesData = $state({ supported: true, services: [], message: null });
+  let managedApps = $state([]);
+  let appWizardOpen = $state(false);
+  let editingApp = $state(null);
   let serviceSearch = $state('');
   let serviceBusy = $state('');
   let serviceToast = $state('');
@@ -79,7 +92,7 @@
     {
       label: 'Security',
       items: [
-        { id: 'firewall', label: 'Firewall', icon: 'M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z' },
+        { id: 'firewall', label: 'Firewall & WAF', icon: 'M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z' },
         { id: 'wireguard', label: 'WireGuard VPN', icon: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10zm-3-9l2 2 4-4' },
         { id: 'sec_audit', label: 'Security & Alerts', icon: 'M12 9v4m0 4h.01M10.3 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z' },
         { id: 'audit', label: 'Audit Log', icon: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2' },
@@ -92,15 +105,62 @@
     navGroups.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Overview'
   );
 
-  let cmdResults = $derived(
-    navGroups
-      .flatMap((g) => g.items.map((i) => ({ ...i, group: g.label })))
-      .filter((i) => {
-        const q = cmdQuery.trim().toLowerCase();
-        if (!q) return true;
-        return i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q);
-      })
-  );
+  let cmdResults = $derived.by(() => {
+    const q = cmdQuery.trim().toLowerCase();
+    const base = navGroups.flatMap((g) => g.items.map((i) => ({ ...i, group: g.label })));
+    const all = [...base, ...cmdEntities];
+    if (!q) return all.slice(0, 24);
+    return all
+      .filter((i) => i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q))
+      .slice(0, 30);
+  });
+
+  function applyTheme(next) {
+    theme = next;
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = next;
+    }
+    try {
+      localStorage.setItem('lembara_theme', next);
+    } catch {}
+  }
+
+  function toggleTheme() {
+    applyTheme(theme === 'dark' ? 'light' : 'dark');
+  }
+
+  async function openCmdPalette() {
+    cmdOpen = true;
+    cmdQuery = '';
+    const now = Date.now();
+    if (now - cmdEntitiesFetchedAt < 30000) return;
+    cmdEntitiesFetchedAt = now;
+    try {
+      const [ng, db, dk, cl] = await Promise.all([
+        apiFetch('/nginx/overview').catch(() => ({ vhosts: [] })),
+        apiFetch('/databases/overview').catch(() => ({ databases: [] })),
+        apiFetch('/docker/containers').catch(() => ({ containers: [] })),
+        apiFetch('/cluster/nodes').catch(() => ({ nodes: [] })),
+      ]);
+      const items = [];
+      for (const v of ng.vhosts || []) {
+        const label = (v.server_names || []).join(', ') || v.file;
+        items.push({ id: 'websites', label: `Domain: ${label}`, group: 'Websites & Proxy' });
+      }
+      for (const d of db.databases || []) {
+        items.push({ id: 'databases', label: `DB: ${d.name}`, group: 'Databases' });
+      }
+      for (const c of dk.containers || []) {
+        items.push({ id: 'docker', label: `Container: ${c.name} (${c.state})`, group: 'Docker' });
+      }
+      for (const n of cl.nodes || []) {
+        items.push({ id: 'cluster', label: `Node: ${n.name} (${n.online ? 'ONLINE' : 'OFFLINE'})`, group: 'Cluster' });
+      }
+      cmdEntities = items;
+    } catch {
+      // ignore palette background fetch errors
+    }
+  }
 
   let filteredServices = $derived(
     (servicesData.services || []).filter((s) => {
@@ -240,7 +300,24 @@
 
   async function loadServices() {
     try {
-      servicesData = await apiFetch('/services');
+      const [svcRes, appsRes] = await Promise.all([
+        apiFetch('/services'),
+        apiFetch('/services/apps').catch(() => ({ apps: [] })),
+      ]);
+      servicesData = svcRes;
+      managedApps = appsRes.apps || [];
+    } catch (err) {
+      serviceToast = `Error: ${err.message}`;
+    }
+  }
+
+  async function deleteManagedApp(slug) {
+    if (!confirm(`Stop, disable, dan hapus managed daemon lembara-app-${slug}.service?`)) return;
+    serviceToast = '';
+    try {
+      const res = await apiFetch(`/services/apps/${encodeURIComponent(slug)}/delete`, { method: 'POST' });
+      serviceToast = res.message || `Managed app ${slug} dihapus.`;
+      await loadServices();
     } catch (err) {
       serviceToast = `Error: ${err.message}`;
     }
@@ -307,21 +384,32 @@
   }
 
   onMount(() => {
+    try {
+      const saved = localStorage.getItem('lembara_theme');
+      applyTheme(saved === 'light' ? 'light' : 'dark');
+    } catch {
+      applyTheme('dark');
+    }
     checkAuth();
     const onGlobalKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (user) {
-          cmdOpen = !cmdOpen;
-          cmdQuery = '';
+          if (cmdOpen) cmdOpen = false;
+          else openCmdPalette();
         }
       } else if (e.key === 'Escape' && cmdOpen) {
         cmdOpen = false;
       }
     };
+    const onOpenTasks = () => {
+      taskDrawerOpen = true;
+    };
     window.addEventListener('keydown', onGlobalKey);
+    window.addEventListener('lembara:open-tasks', onOpenTasks);
     return () => {
       window.removeEventListener('keydown', onGlobalKey);
+      window.removeEventListener('lembara:open-tasks', onOpenTasks);
       clearTimeout(reconnectTimer);
       if (ws) try { ws.close(); } catch {}
     };
@@ -441,7 +529,18 @@
         </div>
 
         <div class="topbar-right">
-          <button class="btn btn-sm" onclick={() => { cmdOpen = true; cmdQuery = ''; }}>
+          <button class="btn btn-sm" onclick={toggleTheme} title="Ganti Tema Light/Dark">
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
+          {#if user?.role === 'admin'}
+            <button class="btn btn-sm mono" onclick={() => { termDrawerOpen = !termDrawerOpen; }}>
+              &gt;_ Terminal
+            </button>
+          {/if}
+          <button class="btn btn-sm" onclick={() => { taskDrawerOpen = true; }}>
+            Tasks{#if runningTasks > 0} <span class="badge-warn" style="margin-left: 4px; padding: 1px 6px; font-size: 10.5px;">{runningTasks}</span>{/if}
+          </button>
+          <button class="btn btn-sm" onclick={openCmdPalette}>
             ⌘K Cari
           </button>
           <span class="badge {wsConnected ? 'badge-ok' : 'badge-warn'}">
@@ -612,6 +711,8 @@
                 {/if}
               </div>
             </section>
+
+            <MetricsHistory isAdmin={user?.role === 'admin'} />
           {/if}
         {:else if activeTab === 'store'}
           <StoreTab />
@@ -640,6 +741,66 @@
         {:else if activeTab === 'cluster'}
           <ClusterTab ownNodeToken={user.node_token || ''} />
         {:else if activeTab === 'services'}
+          <section class="card" style="margin-bottom: 14px;">
+            <div class="row-between" style="margin-bottom: 12px; gap: 10px; flex-wrap: wrap;">
+              <div>
+                <h2 class="section-title" style="margin: 0;">LEMBARA Managed Apps (Node / Go / Rust)</h2>
+                <div class="muted" style="font-size: 12px;">Pengganti PM2 &amp; Supervisor berbasis systemd native dengan cgroups v2 limit</div>
+              </div>
+              <button
+                class="btn btn-primary btn-sm"
+                onclick={() => { editingApp = null; appWizardOpen = true; }}
+              >
+                + Buat App Daemon (Node/Go/Rust)
+              </button>
+            </div>
+
+            {#if !managedApps.length}
+              <div class="muted" style="font-size: 12.5px;">Belum ada managed app daemon. Klik <strong>+ Buat App Daemon</strong> untuk mendaftarkan aplikasi Node.js, Go, Rust, atau Python.</div>
+            {:else}
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Unit</th>
+                      <th>Runtime</th>
+                      <th>Status</th>
+                      <th>Working Dir &amp; Limits</th>
+                      <th>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each managedApps as app}
+                      <tr>
+                        <td class="mono"><strong>{app.unit}</strong></td>
+                        <td><span class="badge badge-muted">{app.runtime.toUpperCase()}</span></td>
+                        <td>
+                          <span class="badge {app.active === 'active' ? 'badge-ok' : 'badge-warn'}">
+                            {app.active}
+                          </span>
+                        </td>
+                        <td class="mono muted" style="font-size: 11.5px;">
+                          {app.working_dir}
+                          {#if app.memory_max_mb} · RAM {app.memory_max_mb}M{/if}
+                          {#if app.cpu_quota_percent} · CPU {app.cpu_quota_percent}%{/if}
+                        </td>
+                        <td>
+                          <div style="display: flex; gap: 5px; flex-wrap: wrap;">
+                            <button class="btn btn-sm" onclick={() => runServiceAction(app.unit, 'start')}>Start</button>
+                            <button class="btn btn-sm" onclick={() => runServiceAction(app.unit, 'restart')}>Restart</button>
+                            <button class="btn btn-sm" onclick={() => openLogs(app.unit)}>Logs</button>
+                            <button class="btn btn-sm" onclick={() => { editingApp = app; appWizardOpen = true; }}>Edit</button>
+                            <button class="btn btn-sm btn-danger" onclick={() => deleteManagedApp(app.slug)}>Hapus</button>
+                          </div>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          </section>
+
           <section class="card">
             <div class="row-between" style="margin-bottom: 14px; gap: 12px; flex-wrap: wrap;">
               <h2 class="section-title" style="margin: 0;">Systemd Services</h2>
@@ -745,6 +906,24 @@
     </div>
   </div>
 
+  <TaskDrawer
+    open={taskDrawerOpen}
+    onclose={() => { taskDrawerOpen = false; }}
+    oncountchange={(n) => { runningTasks = n; }}
+  />
+
+  <AppDaemonModal
+    open={appWizardOpen}
+    {editingApp}
+    onclose={() => { appWizardOpen = false; editingApp = null; }}
+    onsaved={(msg) => { serviceToast = msg; loadServices(); }}
+  />
+
+  <TerminalDrawer
+    open={termDrawerOpen}
+    onclose={() => { termDrawerOpen = false; }}
+  />
+
   {#if cmdOpen}
     <div
       class="modal-backdrop"
@@ -762,7 +941,7 @@
       >
         <input
           class="input"
-          placeholder="Lompat cepat ke modul (mis. Docker, Files, Terminal, Audit)..."
+          placeholder="Cari modul, domain, database, container, atau node..."
           bind:value={cmdQuery}
         />
         <div class="cmd-list">

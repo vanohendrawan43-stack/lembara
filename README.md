@@ -1,37 +1,40 @@
-# LEMBARA
+# LEMBARA v2
 
-**LEMBARA** adalah server control panel modern berbasis **Rust native** (*single binary*, ~6–11 MB RSS) dengan antarmuka **Svelte 5** ter-embed (`rust-embed`). Dirancang untuk ringan, aman secara default, dan siap produksi untuk server Linux x86_64 maupun ARM64 (Ubuntu, Debian, Armbian).
+**LEMBARA v2** adalah server control panel modern berbasis **Rust native** (*single binary*, ~6–11 MB RSS) dengan antarmuka **Svelte 5** ter-embed (`rust-embed`). Dirancang untuk ringan, aman secara default, dan siap produksi untuk server Linux x86_64 maupun ARM64 (Ubuntu, Debian, Armbian) — melampaui fitur Pro aaPanel tanpa lisensi berbayar.
 
 ---
 
-## Fitur Lengkap (16+ Modul Terintegrasi)
+## Fitur Lengkap LEMBARA v2 (Fase A – D)
 
 ### Monitor & Observability
-- **Real-Time Telemetry (WebSocket)**: Shared demand-driven broadcaster (0% CPU saat idle, refresh bertingkat CPU/RAM/Net 2s, Top Processes minimal 6s, Disk 30s) + live Open Ports & Kill PID.
+- **Real-Time Telemetry (WebSocket) & Historical Monitoring (1j / 6j / 24j / 7h / 30h)**: Shared demand-driven broadcaster (0% CPU saat idle) + recorder time-series SQLite ultra-ringan (CPU, RAM, Load, Net I/O, Disk I/O, retensi 30 hari, server-side downsampling 120 titik, grafik pure SVG).
 - **System Log Explorer**: Inspeksi log `journalctl` / `lembara` / Nginx / syslog secara instan dengan filter kata kunci.
-- **Multi-VPS Cluster Mode**: Pantau beberapa server LEMBARA sekaligus dengan enkripsi `node_token` di SQLite dan opsi **TLS Certificate SHA-256 Fingerprint Pinning**.
+- **Multi-VPS Cluster & Remote Control**: Pantau & **kontrol langsung Systemd Services + Docker Containers** di beberapa server LEMBARA dari 1 Master dengan enkripsi `node_token` dan **TLS Certificate SHA-256 Fingerprint Pinning**.
+- **Global Task Queue Drawer**: Pantau progres & log background task (Cloud Upload, instalasi ekstensi PHP, dll.) secara real-time dari topbar.
 
-### Infrastruktur
-- **LEMBARA App Store**: Instalasi 1-klik paket resmi (`nginx`, `mariadb`, `docker`, `certbot`, `redis`, `php-fpm`, `nodejs`, `fail2ban`, `wireguard`) dengan Pre-Flight Port Check, proteksi `Custom (/www)`, live log streaming, dan Disk Cleaner.
-- **Websites & Reverse Proxy**: Buat reverse proxy Nginx dengan auto-validation `nginx -t` & auto-rollback, Vhost Editor Pro, **SSL Expiry Monitor (Let's Encrypt Certbot)**, serta **Traffic & WAF Monitor** + 1-klik Ban IP ke UFW.
-- **Systemd Services & cgroups v2 Guard**: Kontrol `start`/`stop`/`restart`/`reload`, live `journalctl` log viewer, dan pembatasan `MemoryMax` & `CPUQuota` per service.
-- **Docker & Compose Stacks**: Manajemen container, live stats, images, system prune, dan deploy/down/delete Docker Compose stacks.
-- **LEMBARA DB Studio (Pengganti phpMyAdmin Terintegrasi)**:
-  - **Vault Kredensial Terenkripsi** (`ring` ChaCha20-Poly1305 AEAD): kelola password global MariaDB root (`/root/.my.cnf`) & password per-database secara aman.
-  - **DB Explorer**: Browse data (paginasi, sort, search, Insert/Edit/Delete row), Structure (kolom, index, DDL whitelist ketat, Rename/Optimize/Truncate/Drop), SQL Console, Streaming Import/Export (`.sql`/`.sql.gz`), dan Live Processlist + Kill Query.
-  - **Arsip Backup**: Backup `.sql.gz`, streaming download, dan 1-klik restore.
+### Infrastruktur & Runtime
+- **LEMBARA App Store, Config Tuner & Multi-PHP Manager**:
+  - Instalasi 1-klik paket resmi (`nginx`, `mariadb`, `docker`, `certbot`, `redis`, `php-fpm`, `nodejs`, `fail2ban`, `wireguard`) dengan Pre-Flight Port Check & Disk Cleaner.
+  - **App Config Tuner**: tuning in-place `nginx.conf`, MariaDB (`99-lembara-tuning.cnf`), dan `redis.conf` lengkap dengan **Auto-Preset RAM (`1GB` / `2GB` / `4GB` / `8GB`)** & auto-rollback.
+  - **Multi-PHP Manager**: deteksi banyak versi PHP-FPM, 1-klik install ekstensi via Task Queue, editor `php.ini`, dan kontrol service PHP-FPM.
+- **Website Manager Pro**: Wizard 4 tipe (**Reverse Proxy Node/Go/Rust + multi-upstream load balancing**, **SPA**, **Static**, **PHP-FPM**), modal Settings 5-tab (Force HTTPS, `{SHA}` Basic Auth, URL Rewrite Presets, Redirect 301/302, Anti-Hotlink, Per-Site Access/Error Logs, Raw Config **CodeMirror 6**), serta SSL Certbot & Traffic Monitor.
+- **Systemd App / Daemon Wizard (Pengganti PM2 & Supervisor)**: Buat, edit, dan kelola unit `lembara-app-<slug>.service` untuk Node.js / Go / Rust / Python dengan env vars & cgroups v2 (`MemoryMax`, `CPUQuota`).
+- **Docker, Compose Stacks & 1-Click App Catalog**: Manajemen container, live stats, deteksi bypass UFW, editor Compose YAML (**CodeMirror 6**), serta **8 template 1-Klik siap produksi** (Uptime Kuma, n8n, MinIO S3, Gitea, Redis 7, PostgreSQL+Adminer, WordPress, Umami) yang seluruhnya terikat aman ke `127.0.0.1`.
+- **LEMBARA DB Studio Multi-Engine + Off-Site Cloud Backup (S3/R2/MinIO)**:
+  - **MariaDB / MySQL**: Vault Kredensial (`ring` ChaCha20-Poly1305 AEAD), DB Explorer pengganti phpMyAdmin (Browse, Structure/DDL, SQL Console, Import/Export, Processlist), Arsip Backup streaming.
+  - **PostgreSQL Manager**: Overview DB & roles, create/drop DB, streaming `pg_dump` `.sql.gz`, dan SQL Console (**CodeMirror 6**).
+  - **Redis Key Explorer**: Client TCP RESP native (0 crate eksternal), support port lokal custom, `SCAN` keys + `TYPE`/`TTL`, inspeksi String/List/Set/Hash/ZSet, hapus key, dan `FLUSHDB`.
+  - **Off-Site Cloud Backup (S3 / Cloudflare R2 / MinIO)**: Implementasi AWS Signature V4 native (`ring` + streaming `UNSIGNED-PAYLOAD`), upload 1-klik via Task Queue, hapus objek remote, dan auto-upload + rotasi otomatis dari Cron.
 
-### Operasi
-- **File Manager Pro**: Browse direktori, editor teks (maks 5 MB), streaming download (`ReaderStream`), chunked atomic upload (maks 100 MB), `chmod`, compress `.tar.gz`, dan extract `.tar.gz`/`.zip` dengan proteksi **Zip/Tar Slip**, symlink escape, dan batas archive bomb (500 MB / 10.000 file).
-- **Web Terminal (PTY)**: Terminal interaktif penuh berbasis `portable-pty` + `xterm.js` (khusus role `admin`).
-- **Git Auto-Deploy**: Pull/build/restart otomatis + rollback ke commit sebelumnya + webhook endpoint (prioritas header `X-Webhook-Token` / `Authorization: Bearer`).
-- **Native Cron Scheduler**: Penjadwalan job mandiri di dalam binary LEMBARA dengan log eksekusi dan manual trigger.
+### Operasi & UX Beyond aaPanel
+- **File Manager Pro + Multi-Tab IDE (CodeMirror 6)**: Breadcrumb, drag & drop upload, Recycle Bin (Trash + Restore), Copy/Cut/Paste/Batch Compress/Rename/Dir-Size, Search nama & isi file, Remote URL Download anti-SSRF, safe inline preview (Gambar & PDF), dan proteksi **Zip/Tar Slip**.
+- **Floating Bottom Terminal Drawer + Web Terminal (PTY)**: Terminal interaktif `xterm.js` + `portable-pty` yang bisa dibuka kapan saja dari topbar (Normal `320px` / Lebar `60vh`).
+- **Super Command Palette (`Ctrl+K`) & Light/Dark Theme Switcher**: Lompat instan ke modul, domain, database, container, atau cluster node + toggle tema Terang/Gelap persisten.
+- **Git Auto-Deploy** & **Cron Visual Builder (6 Native Presets)**: Jadwal visual tanpa hafal sintaks cron + preset `backup_db`, `backup_site` (dengan auto-upload S3/R2), `http_ping`, `log_rotate`, `free_cache`, dan `shell`.
 
 ### Keamanan & Tata Kelola
-- **Firewall (UFW)** & **WireGuard VPN Peer Manager**: Kelola rule port/IP, 1-klik ban, inisialisasi interface WireGuard, dan manajemen peer persisten.
-- **Security Posture Audit & Native Alerting**: Skor audit keamanan otomatis + notifikasi threshold CPU/RAM/Disk via WhatsApp Gateway, Telegram, atau Generic Webhook.
-- **RBAC Multi-User (`admin` / `operator` / `viewer`) & 2FA TOTP (RFC 6238)**: Password Argon2id, HttpOnly + SameSite=Strict JWT cookie, login rate limiter (5x gagal → ban 15 menit), dan verifikasi TOTP berbasis `ring::hmac`.
-- **Immutable Audit Log & Panel Export/Import JSON**: Seluruh aksi tercatat di SQLite (WAL mode + auto-checkpoint tiap 6 jam). Export panel secara default meredaksi seluruh secret (kecuali `?include_secrets=true`).
+- **Unified Firewall & WAF Pro**: UFW Rules, **Active Nginx WAF Pro** (CC rate limit, SQLi/XSS, bad bots, sensitive paths, IP blacklist/whitelist), **Fail2Ban IPS GUI** (status jail, unban 1-klik, preset SSH+Nginx), dan **Website Tamper-Proof Anti-Deface** (`chattr +i` + whitelist folder writable).
+- **WireGuard VPN Peer Manager**, **Security Posture Audit & Alerting** (WhatsApp/Telegram/Webhook), **RBAC Multi-User + 2FA TOTP (RFC 6238)**, **SFTP Chroot Account Manager**, dan **Immutable Audit Log**.
 
 ---
 

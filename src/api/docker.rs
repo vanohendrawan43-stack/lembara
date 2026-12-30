@@ -96,6 +96,13 @@ pub(super) async fn docker_prune(
     }
 }
 
+pub(super) async fn docker_catalog(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(serde_json::json!({ "apps": docker::list_catalog_apps() })).into_response()
+}
+
 pub(super) async fn docker_stacks(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
     if extract_claims(&jar, &state).is_none() {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");

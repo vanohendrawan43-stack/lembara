@@ -64,6 +64,11 @@ pub(super) struct AuditQuery {
 }
 
 #[derive(Deserialize)]
+pub(super) struct MetricsQuery {
+    pub(super) range: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct PathQuery {
     pub(super) path: Option<String>,
 }
@@ -82,6 +87,60 @@ pub(super) struct WriteFileRequest {
 #[derive(Deserialize)]
 pub(super) struct SinglePathRequest {
     pub(super) path: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeleteFileRequest {
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) permanent: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrashIdRequest {
+    pub(super) id: i64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RenameFileRequest {
+    pub(super) path: String,
+    pub(super) new_name: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CopyMoveRequest {
+    pub(super) paths: Vec<String>,
+    pub(super) dest_dir: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BatchDeleteRequest {
+    pub(super) paths: Vec<String>,
+    #[serde(default)]
+    pub(super) permanent: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BatchCompressRequest {
+    pub(super) paths: Vec<String>,
+    #[serde(default)]
+    pub(super) archive_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FileSearchQuery {
+    pub(super) dir: String,
+    pub(super) q: String,
+    #[serde(default)]
+    pub(super) content: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RemoteDownloadRequest {
+    pub(super) dir: String,
+    pub(super) url: String,
+    #[serde(default)]
+    pub(super) filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +190,12 @@ pub(super) struct ToggleCronRequest {
 #[derive(Deserialize)]
 pub(super) struct VhostFileQuery {
     pub(super) file: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SiteLogQuery {
+    pub(super) kind: Option<String>,
+    pub(super) lines: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +268,72 @@ pub(super) struct PanelImportPayload {
     pub(super) cluster_nodes: Option<Vec<nodes::AddNodeRequest>>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct CloudUploadRequest {
+    pub(super) source: String,
+    pub(super) filename: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CloudDeleteObjectRequest {
+    pub(super) key: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Fail2BanUnbanRequest {
+    pub(super) jail: String,
+    pub(super) ip: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Fail2BanPresetRequest {
+    #[serde(default)]
+    pub(super) preset: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TamperToggleRequest {
+    pub(super) lock: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedisConnQuery {
+    pub(super) port: Option<u16>,
+    pub(super) password: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedisKeysQuery {
+    pub(super) port: Option<u16>,
+    pub(super) password: Option<String>,
+    pub(super) db: Option<u8>,
+    pub(super) pattern: Option<String>,
+    pub(super) count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedisKeyQuery {
+    pub(super) port: Option<u16>,
+    pub(super) password: Option<String>,
+    pub(super) db: Option<u8>,
+    pub(super) key: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedisDeleteKeyRequest {
+    pub(super) port: Option<u16>,
+    pub(super) password: Option<String>,
+    pub(super) db: Option<u8>,
+    pub(super) key: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedisFlushRequest {
+    pub(super) port: Option<u16>,
+    pub(super) password: Option<String>,
+    pub(super) db: Option<u8>,
+}
+
 #[derive(Serialize)]
 pub(super) struct ApiError {
     pub(super) error: String,
@@ -259,11 +390,18 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/totp/disable", post(auth::totp_disable))
         .route("/users", get(auth::users_list).post(auth::users_create))
         .route("/users/{id}/delete", post(auth::users_delete))
+        .route("/sftp/accounts", get(auth::sftp_list).post(auth::sftp_create))
+        .route("/sftp/accounts/{id}/password", post(auth::sftp_update_password))
+        .route("/sftp/accounts/{id}/delete", post(auth::sftp_delete))
         .route("/system/snapshot", get(system::system_snapshot))
         .route("/system/ws", get(system::system_ws))
         .route("/system/ports", get(system::system_ports))
         .route("/system/kill/{pid}", post(system::system_kill_pid))
+        .route("/system/metrics", get(system::system_metrics))
+        .route("/system/metrics/clear", post(system::system_metrics_clear))
         .route("/services", get(system::list_services))
+        .route("/services/apps", get(system::list_managed_apps).post(system::create_managed_app))
+        .route("/services/apps/{slug}/delete", post(system::delete_managed_app))
         .route("/services/{unit}/{action}", post(system::control_service))
         .route("/services/{unit}/logs", get(system::service_logs))
         .route("/services/{unit}/limits", post(system::service_limits))
@@ -274,13 +412,27 @@ pub fn api_router() -> Router<AppState> {
         .route("/deploy/projects/{id}/runs", get(deploy::deploy_runs))
         .route("/webhooks/deploy/{id}", post(deploy::deploy_webhook))
         .route("/node/telemetry", get(cluster::node_telemetry))
+        .route("/node/services", get(cluster::node_services))
+        .route("/node/services/{unit}/{action}", post(cluster::node_service_control))
+        .route("/node/containers", get(cluster::node_containers))
+        .route("/node/containers/{id}/{action}", post(cluster::node_container_control))
         .route("/cluster/nodes", get(cluster::cluster_list).post(cluster::cluster_add))
         .route("/cluster/nodes/{id}/delete", post(cluster::cluster_delete))
+        .route("/cluster/nodes/{id}/services", get(cluster::cluster_node_services))
+        .route("/cluster/nodes/{id}/services/{unit}/{action}", post(cluster::cluster_node_service_control))
+        .route("/cluster/nodes/{id}/containers", get(cluster::cluster_node_containers))
+        .route("/cluster/nodes/{id}/containers/{cid}/{action}", post(cluster::cluster_node_container_control))
         .route("/store/apps", get(cluster::store_overview))
         .route("/store/install/{id}", post(cluster::store_install))
         .route("/store/uninstall/{id}", post(cluster::store_uninstall))
         .route("/store/jobs/{id}", get(cluster::store_job))
         .route("/store/cleanup", post(cluster::store_cleanup))
+        .route("/tuner/overview", get(cluster::tuner_overview))
+        .route("/tuner/{app}", post(cluster::tuner_apply))
+        .route("/php/overview", get(cluster::php_overview))
+        .route("/php/extension/install", post(cluster::php_install_extension))
+        .route("/php/ini", post(cluster::php_update_ini))
+        .route("/php/{version}/{action}", post(cluster::php_control_fpm))
         .route("/logs/system", get(cluster::system_logs))
         .route("/nginx/overview", get(nginx::nginx_overview))
         .route("/nginx/proxy", post(nginx::nginx_create_proxy))
@@ -291,6 +443,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/nginx/traffic", get(nginx::nginx_traffic))
         .route("/nginx/ssl/certs", get(nginx::nginx_ssl_certs))
         .route("/nginx/ssl/renew", post(nginx::nginx_ssl_renew))
+        .route("/nginx/php-versions", get(nginx::nginx_php_versions))
+        .route("/nginx/sites/create", post(nginx::nginx_create_site))
+        .route(
+            "/nginx/sites/{file}/settings",
+            get(nginx::nginx_get_site_settings).post(nginx::nginx_update_site_settings),
+        )
+        .route("/nginx/sites/{file}/logs", get(nginx::nginx_site_logs))
         .route("/files/list", get(files::files_list))
         .route("/files/read", get(files::files_read))
         .route("/files/write", post(files::files_write))
@@ -304,7 +463,22 @@ pub fn api_router() -> Router<AppState> {
         .route("/files/chmod", post(files::files_chmod))
         .route("/files/compress", post(files::files_compress))
         .route("/files/extract", post(files::files_extract))
+        .route("/files/rename", post(files::files_rename))
+        .route("/files/copy", post(files::files_copy))
+        .route("/files/move", post(files::files_move))
+        .route("/files/batch-delete", post(files::files_batch_delete))
+        .route("/files/batch-compress", post(files::files_batch_compress))
+        .route("/files/dir-size", get(files::files_dir_size))
+        .route("/files/search", get(files::files_search))
+        .route("/files/remote-download", post(files::files_remote_download))
+        .route("/files/preview", get(files::files_preview))
+        .route("/files/trash", get(files::files_trash_list))
+        .route("/files/trash/restore", post(files::files_trash_restore))
+        .route("/files/trash/delete", post(files::files_trash_delete))
+        .route("/files/trash/empty", post(files::files_trash_empty))
         .route("/cron/jobs", get(cron::cron_list).post(cron::cron_create))
+        .route("/cron/targets", get(cron::cron_targets))
+        .route("/cron/jobs/{id}/update", post(cron::cron_update))
         .route("/cron/jobs/{id}/toggle", post(cron::cron_toggle))
         .route("/cron/jobs/{id}/run", post(cron::cron_run))
         .route("/cron/jobs/{id}/delete", post(cron::cron_delete))
@@ -313,6 +487,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/docker/containers/{id}/logs", get(docker::docker_logs))
         .route("/docker/images", get(docker::docker_images))
         .route("/docker/prune", post(docker::docker_prune))
+        .route("/docker/catalog", get(docker::docker_catalog))
         .route("/docker/stacks", get(docker::docker_stacks))
         .route("/docker/stacks/deploy", post(docker::docker_stack_deploy))
         .route("/docker/stacks/{name}/down", post(docker::docker_stack_down))
@@ -359,6 +534,16 @@ pub fn api_router() -> Router<AppState> {
         .route("/databases/backups/download", get(database::db_download_backup))
         .route("/databases/backups/restore", post(database::db_restore_backup))
         .route("/databases/query", post(database::db_run_query))
+        .route("/databases/pg/overview", get(database::pg_overview))
+        .route("/databases/pg/create", post(database::pg_create))
+        .route("/databases/pg/{name}/drop", post(database::pg_drop))
+        .route("/databases/pg/{name}/backup", post(database::pg_backup))
+        .route("/databases/pg/query", post(database::pg_query))
+        .route("/databases/redis/overview", get(database::redis_overview))
+        .route("/databases/redis/keys", get(database::redis_keys))
+        .route("/databases/redis/key", get(database::redis_get_key))
+        .route("/databases/redis/key/delete", post(database::redis_delete_key))
+        .route("/databases/redis/flush", post(database::redis_flush))
         .route("/firewall/overview", get(network::fw_overview))
         .route("/firewall/rules", post(network::fw_add_rule))
         .route("/firewall/rules/{number}/delete", post(network::fw_delete_rule))
@@ -370,8 +555,23 @@ pub fn api_router() -> Router<AppState> {
         .route("/panel/export", get(cluster::panel_export))
         .route("/panel/import", post(cluster::panel_import))
         .route("/security/audit", get(cluster::security_audit))
+        .route("/security/waf", get(network::waf_get).post(network::waf_save))
+        .route("/security/fail2ban", get(network::fail2ban_overview))
+        .route("/security/fail2ban/unban", post(network::fail2ban_unban))
+        .route("/security/fail2ban/preset", post(network::fail2ban_preset))
+        .route("/security/tamper", get(network::tamper_list).post(network::tamper_upsert))
+        .route("/security/tamper/{id}/toggle", post(network::tamper_toggle))
+        .route("/security/tamper/{id}/delete", post(network::tamper_delete))
         .route("/alerts/config", get(cluster::alerts_get_config).post(cluster::alerts_save_config))
         .route("/alerts/test", post(cluster::alerts_test))
+        .route("/tasks", get(cluster::tasks_list))
+        .route("/tasks/{id}", get(cluster::tasks_get))
+        .route("/tasks/clear", post(cluster::tasks_clear))
+        .route("/cloud/config", get(cluster::cloud_get_config).post(cluster::cloud_save_config))
+        .route("/cloud/test", post(cluster::cloud_test))
+        .route("/cloud/objects", get(cluster::cloud_objects))
+        .route("/cloud/objects/delete", post(cluster::cloud_delete_object))
+        .route("/cloud/upload", post(cluster::cloud_upload))
         .route("/terminal/ws", get(system::terminal_ws))
         .route("/audit", get(system::audit_logs))
 }
@@ -542,5 +742,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_files_preview_pdf_headers_preserved_under_if_not_present() {
+        use axum::http::HeaderValue;
+        use tower_http::set_header::SetResponseHeaderLayer;
+
+        let state = test_state();
+        let pdf_path = state.config.data_dir.join("sample.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let cookie = cookie_for(&state, "admin", "admin");
+
+        let app = api_router()
+            .layer(SetResponseHeaderLayer::if_not_present(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            ))
+            .layer(SetResponseHeaderLayer::if_not_present(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+            ))
+            .with_state(state);
+
+        let uri = format!(
+            "/files/preview?path={}",
+            pdf_path.to_string_lossy().replace('\\', "%5C")
+        );
+        let resp = app
+            .oneshot(req_with_addr(Method::GET, &uri, Some(&cookie), ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "SAMEORIGIN"
+        );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("object-src 'self'"));
+        assert!(!csp.contains("sandbox"));
     }
 }

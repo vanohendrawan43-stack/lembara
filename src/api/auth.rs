@@ -360,3 +360,82 @@ pub(super) async fn users_delete(
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
+
+pub(super) async fn sftp_list(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match crate::modules::sftp::list_accounts(&state.db) {
+        Ok(accounts) => Json(serde_json::json!({ "accounts": accounts })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn sftp_create(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<crate::modules::sftp::CreateSftpRequest>,
+) -> impl IntoResponse {
+    let claims = match super::require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let uname = payload.username.clone();
+    match crate::modules::sftp::create_account(&state.db, payload).await {
+        Ok(acc) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "SFTP_CREATE",
+                &acc.username,
+                "OK",
+                &acc.root_dir,
+            );
+            Json(serde_json::json!({ "ok": true, "account": acc })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "SFTP_CREATE", &uname, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn sftp_update_password(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(payload): Json<crate::modules::sftp::UpdateSftpPasswordRequest>,
+) -> impl IntoResponse {
+    let claims = match super::require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match crate::modules::sftp::update_password(&state.db, id, &payload.password).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "SFTP_PASSWD", &id.to_string(), "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn sftp_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let claims = match super::require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match crate::modules::sftp::delete_account(&state.db, id).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "SFTP_DELETE", &id.to_string(), "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}

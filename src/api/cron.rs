@@ -41,6 +41,40 @@ pub(super) async fn cron_create(
     }
 }
 
+pub(super) async fn cron_update(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(payload): Json<cron::CreateCronRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cron::update_job(&state.db, id, payload) {
+        Ok(job) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "CRON_UPDATE",
+                &job.name,
+                "OK",
+                &format!("{} ({})", job.schedule, job.job_type),
+            );
+            Json(serde_json::json!({ "ok": true, "job": job })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn cron_targets(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(cron::list_targets(&state.db, &state.config.data_dir).await).into_response()
+}
+
 pub(super) async fn cron_toggle(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -74,7 +108,7 @@ pub(super) async fn cron_run(
     let Some(job) = cron::get_job(&state.db, id).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "Cron job tidak ditemukan");
     };
-    match cron::execute_job(&state.db, &job).await {
+    match cron::execute_job(&state.db, &state.config, &job).await {
         Ok(updated) => {
             state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CRON_RUN", &updated.name, &updated.last_status, "Manual run");
             Json(serde_json::json!({ "ok": updated.last_status == "OK", "job": updated })).into_response()

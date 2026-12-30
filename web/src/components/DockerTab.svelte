@@ -1,9 +1,11 @@
 <script>
   import { onMount } from 'svelte';
   import { apiFetch } from '../lib/api.js';
+  import CodeEditor from './CodeEditor.svelte';
 
-  let subTab = $state('containers'); // containers | stacks | images
+  let subTab = $state('containers'); // containers | catalog | stacks | images
   let data = $state({ supported: true, containers: [], message: null });
+  let catalogApps = $state([]);
   let stacks = $state([]);
   let images = $state([]);
 
@@ -35,6 +37,22 @@
     } catch (e) {
       errMsg = e.message;
     }
+  }
+
+  async function loadCatalog() {
+    try {
+      const res = await apiFetch('/docker/catalog');
+      catalogApps = res.apps || [];
+    } catch (e) {
+      errMsg = e.message;
+    }
+  }
+
+  function useCatalogApp(app) {
+    stackName = app.id;
+    stackYaml = app.compose_yaml;
+    subTab = 'stacks';
+    toast = `Template "${app.name}" dimuat ke Compose Editor. Sesuaikan password/port jika perlu lalu klik Deploy.`;
   }
 
   async function loadStacks() {
@@ -160,6 +178,9 @@
     <button class="btn btn-sm {subTab === 'containers' ? 'btn-primary' : ''}" onclick={() => { subTab = 'containers'; loadContainers(); }}>
       Containers & Stats ({data.containers?.length || 0})
     </button>
+    <button class="btn btn-sm {subTab === 'catalog' ? 'btn-primary' : ''}" onclick={() => { subTab = 'catalog'; loadCatalog(); }}>
+      App Catalog (1-Klik)
+    </button>
     <button class="btn btn-sm {subTab === 'stacks' ? 'btn-primary' : ''}" onclick={() => { subTab = 'stacks'; loadStacks(); }}>
       Compose Stacks ({stacks.length})
     </button>
@@ -243,6 +264,31 @@
         </div>
       {/if}
     </div>
+  {:else if subTab === 'catalog'}
+    <div class="card">
+      <div class="row-between" style="margin-bottom: 14px;">
+        <div>
+          <h2 class="section-title" style="margin: 0;">1-Click Docker App Catalog ({catalogApps.length})</h2>
+          <div class="muted" style="font-size: 12px;">Semua template otomatis mengikat port ke <code class="mono">127.0.0.1</code> (aman, tidak bypass UFW)</div>
+        </div>
+        <button class="btn btn-sm" onclick={loadCatalog}>Refresh</button>
+      </div>
+      <div class="catalog-grid">
+        {#each catalogApps as app}
+          <div class="stack-item" style="display: flex; flex-direction: column;">
+            <div class="row-between">
+              <strong style="font-size: 14px;">{app.name}</strong>
+              <span class="badge badge-muted">{app.category}</span>
+            </div>
+            <p class="muted" style="font-size: 12px; margin: 6px 0 10px; flex: 1;">{app.description}</p>
+            <div class="row-between">
+              <span class="mono muted" style="font-size: 11px;">{app.default_port}</span>
+              <button class="btn btn-primary btn-sm" onclick={() => useCatalogApp(app)}>Deploy 1-Klik</button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
   {:else if subTab === 'stacks'}
     <div class="grid-2">
       <div class="card">
@@ -259,10 +305,17 @@
             <span>Nama Stack</span>
             <input class="input mono" placeholder="redis-local" bind:value={stackName} required />
           </label>
-          <label class="field">
-            <span>docker-compose.yml</span>
-            <textarea class="yaml-editor mono" bind:value={stackYaml} rows="11" spellcheck="false" required></textarea>
-          </label>
+          <div class="field">
+            <span>docker-compose.yml (CodeMirror 6 YAML)</span>
+            <div style="height: 260px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden;">
+              <CodeEditor
+                value={stackYaml}
+                filename="docker-compose.yml"
+                onchange={(v) => { stackYaml = v; }}
+                onsave={() => deployStack(null, false)}
+              />
+            </div>
+          </div>
           <div style="display: flex; gap: 8px;">
             <button class="btn btn-primary" type="submit" disabled={busy !== ''}>
               {busy === 'stack-deploy' ? 'Deploying...' : 'Save & Deploy (up -d)'}
@@ -371,6 +424,7 @@
   .stack { display: flex; flex-direction: column; gap: 14px; }
   .subtabs { display: flex; gap: 8px; flex-wrap: wrap; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .catalog-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .section-title { font-size: 15px; font-weight: 600; margin-bottom: 12px; }
   .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
@@ -381,10 +435,6 @@
     padding: 4px 9px; border-radius: 999px; font-size: 12px; cursor: pointer;
   }
   .chip:hover { border-color: var(--accent); }
-  .yaml-editor {
-    width: 100%; background: #070a10; color: #e2e8f0; border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px; font-size: 12.5px; line-height: 1.5; resize: vertical; outline: none;
-  }
   .stack-item {
     background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
   }

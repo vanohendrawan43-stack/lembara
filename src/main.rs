@@ -238,9 +238,11 @@ async fn cmd_serve(
         .map_err(|e| format!("Alamat bind tidak valid: {}", e))?;
 
     let state = AppState::new(cfg.clone(), db);
+    let _ = modules::tasks::mark_interrupted_tasks(&state.db);
     modules::monitor::spawn_telemetry_broadcaster(state.clone());
+    modules::monitor::spawn_metrics_recorder(state.clone());
     modules::notify::spawn_alert_monitor(state.clone());
-    modules::cron::spawn_cron_scheduler(state.db.clone());
+    modules::cron::spawn_cron_scheduler(state.db.clone(), state.config.clone());
     db::spawn_wal_maintenance(state.db.clone());
 
     let panel_routes = Router::new()
@@ -259,7 +261,7 @@ async fn cmd_serve(
         state.clone(),
         ip_allowlist_middleware,
     ))
-    .layer(SetResponseHeaderLayer::overriding(
+    .layer(SetResponseHeaderLayer::if_not_present(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("DENY"),
     ))
@@ -271,7 +273,7 @@ async fn cmd_serve(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     ))
-    .layer(SetResponseHeaderLayer::overriding(
+    .layer(SetResponseHeaderLayer::if_not_present(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'",

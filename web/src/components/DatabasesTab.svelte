@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { apiFetch, apiUrl, copyToClipboard, formatBytes, triggerDownload } from '../lib/api.js';
   import DbExplorer from './DbExplorer.svelte';
+  import PgRedisPanel from './PgRedisPanel.svelte';
 
   let data = $state({
     supported: true,
@@ -11,8 +12,22 @@
     backups: [],
     message: null,
   });
-  let view = $state('vault'); // vault | explorer | backups
+  let view = $state('vault'); // vault | explorer | backups | pg | redis | cloud
   let explorerDb = $state('');
+
+  // Cloud Backup (S3/R2/MinIO)
+  let cloudCfg = $state({
+    enabled: false,
+    endpoint: '',
+    region: 'auto',
+    bucket: '',
+    prefix: 'lembara-backups/',
+    access_key: '',
+    secret_key: '',
+    has_secret_key: false,
+  });
+  let cloudObjects = $state([]);
+  let cloudLoading = $state(false);
 
   let toast = $state('');
   let errMsg = $state('');
@@ -258,6 +273,114 @@
     }
   }
 
+  async function loadCloud() {
+    cloudLoading = true;
+    errMsg = '';
+    try {
+      const cfg = await apiFetch('/cloud/config');
+      cloudCfg = {
+        enabled: !!cfg.enabled,
+        endpoint: cfg.endpoint || '',
+        region: cfg.region || 'auto',
+        bucket: cfg.bucket || '',
+        prefix: cfg.prefix ?? 'lembara-backups/',
+        access_key: cfg.access_key || '',
+        secret_key: '',
+        has_secret_key: !!cfg.has_secret_key,
+      };
+      if (cfg.endpoint && cfg.bucket && cfg.access_key && cfg.has_secret_key) {
+        const res = await apiFetch('/cloud/objects');
+        cloudObjects = res.objects || [];
+      } else {
+        cloudObjects = [];
+      }
+    } catch (err) {
+      errMsg = err.message;
+    } finally {
+      cloudLoading = false;
+    }
+  }
+
+  async function saveCloudConfig(e) {
+    e.preventDefault();
+    toast = '';
+    errMsg = '';
+    busy = 'cloudsave';
+    try {
+      const res = await apiFetch('/cloud/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: cloudCfg.enabled,
+          endpoint: cloudCfg.endpoint,
+          region: cloudCfg.region,
+          bucket: cloudCfg.bucket,
+          prefix: cloudCfg.prefix,
+          access_key: cloudCfg.access_key,
+          secret_key: cloudCfg.secret_key,
+        }),
+      });
+      cloudCfg.has_secret_key = !!res.config?.has_secret_key;
+      cloudCfg.secret_key = '';
+      toast = 'Konfigurasi Cloud Backup S3/R2 berhasil disimpan.';
+    } catch (err) {
+      errMsg = err.message;
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function testCloudConnection() {
+    toast = '';
+    errMsg = '';
+    busy = 'cloudtest';
+    try {
+      const res = await apiFetch('/cloud/test', { method: 'POST' });
+      toast = res.message || 'Koneksi S3/R2 berhasil.';
+      await loadCloud();
+    } catch (err) {
+      errMsg = err.message;
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function uploadBackupToCloud(filename) {
+    toast = '';
+    errMsg = '';
+    busy = `up:${filename}`;
+    try {
+      const res = await apiFetch('/cloud/upload', {
+        method: 'POST',
+        body: JSON.stringify({ source: 'db', filename }),
+      });
+      toast = `Upload cloud dimulai (${res.task_id}). Pantau progres di Global Task Queue.`;
+      window.dispatchEvent(new CustomEvent('lembara:open-tasks'));
+    } catch (err) {
+      errMsg = err.message;
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function deleteCloudObject(key) {
+    if (!confirm(`Hapus objek cloud "${key}" secara permanen dari bucket S3/R2?`)) return;
+    toast = '';
+    errMsg = '';
+    busy = `delcloud:${key}`;
+    try {
+      const res = await apiFetch('/cloud/objects/delete', {
+        method: 'POST',
+        body: JSON.stringify({ key }),
+      });
+      toast = res.message || `Objek ${key} dihapus.`;
+      await loadCloud();
+    } catch (err) {
+      errMsg = err.message;
+    } finally {
+      busy = '';
+    }
+  }
+
   onMount(() => { load(); });
 </script>
 
@@ -273,6 +396,15 @@
       </button>
       <button class={['vtab', view === 'backups' && 'active']} onclick={() => { view = 'backups'; }}>
         Arsip Backup ({data.backups?.length || 0})
+      </button>
+      <button class={['vtab', view === 'pg' && 'active']} onclick={() => { view = 'pg'; }}>
+        PostgreSQL
+      </button>
+      <button class={['vtab', view === 'redis' && 'active']} onclick={() => { view = 'redis'; }}>
+        Redis Explorer
+      </button>
+      <button class={['vtab', view === 'cloud' && 'active']} onclick={() => { view = 'cloud'; loadCloud(); }}>
+        Cloud Backup (S3/R2)
       </button>
     </div>
     <button class="btn btn-sm" onclick={load}>Refresh</button>
@@ -455,6 +587,9 @@
                   <td>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                       <button class="btn btn-sm" onclick={() => downloadBackup(b.name)}>Unduh</button>
+                      <button class="btn btn-sm btn-primary" disabled={busy !== ''} onclick={() => uploadBackupToCloud(b.name)}>
+                        {busy === `up:${b.name}` ? '...' : '↑ Cloud'}
+                      </button>
                       <button class="btn btn-sm" disabled={busy !== ''} onclick={() => restoreBackup(b.name)}>
                         {busy === `rs:${b.name}` ? 'Restoring...' : 'Restore'}
                       </button>
@@ -467,6 +602,110 @@
           </table>
         </div>
       {/if}
+    </div>
+
+  <!-- TAB: POSTGRESQL / REDIS EXPLORER -->
+  {:else if view === 'pg'}
+    <PgRedisPanel mode="pg" />
+  {:else if view === 'redis'}
+    <PgRedisPanel mode="redis" />
+
+  <!-- TAB 4: OFF-SITE CLOUD BACKUP (S3 / R2 / MinIO) -->
+  {:else if view === 'cloud'}
+    <div class="grid-2">
+      <div class="card">
+        <div class="row-between" style="margin-bottom: 10px;">
+          <h2 class="section-title" style="margin: 0;">Konfigurasi S3 / Cloudflare R2 / MinIO</h2>
+          <span class={cloudCfg.enabled ? 'badge-ok' : 'badge-warn'}>
+            {cloudCfg.enabled ? 'Aktif' : 'Nonaktif'}
+          </span>
+        </div>
+        <form class="stack" onsubmit={saveCloudConfig}>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
+            <input type="checkbox" bind:checked={cloudCfg.enabled} />
+            <span>Aktifkan Off-Site Cloud Backup (Streaming AWS SigV4)</span>
+          </label>
+          <label class="field">
+            <span>Endpoint URL</span>
+            <input class="input mono" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com" bind:value={cloudCfg.endpoint} />
+          </label>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+            <label class="field">
+              <span>Bucket</span>
+              <input class="input mono" placeholder="my-backups" bind:value={cloudCfg.bucket} />
+            </label>
+            <label class="field">
+              <span>Region</span>
+              <input class="input mono" placeholder="auto / ap-southeast-1" bind:value={cloudCfg.region} />
+            </label>
+          </div>
+          <label class="field">
+            <span>Prefix Folder</span>
+            <input class="input mono" placeholder="lembara-backups/" bind:value={cloudCfg.prefix} />
+          </label>
+          <label class="field">
+            <span>Access Key ID</span>
+            <input class="input mono" placeholder="AKIA..." bind:value={cloudCfg.access_key} />
+          </label>
+          <label class="field">
+            <span>Secret Access Key {cloudCfg.has_secret_key ? '(tersimpan terenkripsi — kosongkan jika tidak diubah)' : ''}</span>
+            <input class="input mono" type="password" placeholder={cloudCfg.has_secret_key ? '••••••••••••' : 'Masukkan Secret Key'} bind:value={cloudCfg.secret_key} />
+          </label>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-primary" type="submit" disabled={busy !== ''}>
+              {busy === 'cloudsave' ? 'Menyimpan...' : 'Simpan Konfigurasi'}
+            </button>
+            <button class="btn" type="button" disabled={busy !== ''} onclick={testCloudConnection}>
+              {busy === 'cloudtest' ? 'Menguji...' : 'Test Koneksi S3/R2'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="row-between" style="margin-bottom: 10px;">
+          <h2 class="section-title" style="margin: 0;">Objek Backup di Cloud ({cloudObjects.length})</h2>
+          <button class="btn btn-sm" onclick={loadCloud} disabled={cloudLoading}>
+            {cloudLoading ? 'Memuat...' : 'Refresh Objek'}
+          </button>
+        </div>
+        {#if !cloudObjects.length}
+          <div class="muted" style="font-size: 12.5px;">
+            Belum ada objek backup di bucket (atau konfigurasi S3/R2 belum diisi). Gunakan tombol <strong>↑ Cloud</strong> di tab <strong>Arsip Backup</strong> untuk mengunggah backup secara streaming.
+          </div>
+        {:else}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Object Key</th>
+                  <th>Ukuran</th>
+                  <th>Terakhir Diubah</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each cloudObjects as obj}
+                  <tr>
+                    <td class="mono" style="font-size: 12px; word-break: break-all;">{obj.key}</td>
+                    <td class="mono">{formatBytes(obj.size_bytes)}</td>
+                    <td class="mono muted" style="font-size: 11.5px;">{obj.last_modified}</td>
+                    <td>
+                      <button
+                        class="btn btn-sm btn-danger"
+                        disabled={busy !== ''}
+                        onclick={() => deleteCloudObject(obj.key)}
+                      >
+                        {busy === `delcloud:${obj.key}` ? '...' : 'Hapus'}
+                      </button>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
     </div>
   {/if}
 </div>

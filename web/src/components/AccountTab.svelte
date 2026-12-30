@@ -1,8 +1,90 @@
 <script>
   import { onMount } from 'svelte';
-  import { apiFetch, apiUrl, triggerDownload } from '../lib/api.js';
+  import { apiFetch, apiUrl, copyToClipboard, triggerDownload } from '../lib/api.js';
 
   let { user, onUserRefresh } = $props();
+  let subTab = $state('account'); // account | sftp
+
+  // SFTP Chroot Accounts
+  let sftpAccounts = $state([]);
+  let sftpUser = $state('sftp_');
+  let sftpPass = $state('');
+  let sftpRoot = $state('/www/wwwroot/');
+  let sftpReadonly = $state(false);
+  let sftpMsg = $state('');
+  let sftpErr = $state('');
+  let sftpBusy = $state(false);
+
+  async function loadSftp() {
+    sftpErr = '';
+    try {
+      const res = await apiFetch('/sftp/accounts');
+      sftpAccounts = res.accounts || [];
+    } catch (e) {
+      sftpErr = e.message;
+    }
+  }
+
+  async function createSftp(e) {
+    e.preventDefault();
+    sftpMsg = '';
+    sftpErr = '';
+    sftpBusy = true;
+    try {
+      const res = await apiFetch('/sftp/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: sftpUser.trim(),
+          password: sftpPass,
+          root_dir: sftpRoot.trim(),
+          readonly: sftpReadonly,
+        }),
+      });
+      sftpMsg = `Akun SFTP "${res.account?.username}" berhasil dibuat & terkunci ke ${res.account?.root_dir}.`;
+      sftpUser = 'sftp_';
+      sftpPass = '';
+      await loadSftp();
+    } catch (err) {
+      sftpErr = err.message;
+    } finally {
+      sftpBusy = false;
+    }
+  }
+
+  async function resetSftpPass(acc) {
+    const np = prompt(`Masukkan password baru untuk akun SFTP "${acc.username}" (min. 8 karakter):`);
+    if (!np) return;
+    sftpMsg = '';
+    sftpErr = '';
+    try {
+      const res = await apiFetch(`/sftp/accounts/${acc.id}/password`, {
+        method: 'POST',
+        body: JSON.stringify({ password: np }),
+      });
+      sftpMsg = res.message || 'Password SFTP diperbarui.';
+    } catch (err) {
+      sftpErr = err.message;
+    }
+  }
+
+  async function deleteSftp(acc) {
+    if (!confirm(`Hapus akun SFTP "${acc.username}" dari Linux & sshd_config?`)) return;
+    sftpMsg = '';
+    sftpErr = '';
+    try {
+      const res = await apiFetch(`/sftp/accounts/${acc.id}/delete`, { method: 'POST' });
+      sftpMsg = res.message || 'Akun SFTP dihapus.';
+      await loadSftp();
+    } catch (err) {
+      sftpErr = err.message;
+    }
+  }
+
+  async function copySftpCmd(acc) {
+    const host = window.location.hostname || 'SERVER_IP';
+    const ok = await copyToClipboard(`sftp ${acc.username}@${host}`);
+    sftpMsg = ok ? `Perintah "sftp ${acc.username}@${host}" disalin.` : 'Gagal menyalin.';
+  }
 
   let currentPassword = $state('');
   let newPassword = $state('');
@@ -161,6 +243,93 @@
 </script>
 
 <div class="stack">
+  <div class="card" style="padding: 10px 14px;">
+    <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+      <button class={['vtab', subTab === 'account' && 'active']} onclick={() => { subTab = 'account'; }}>
+        Account &amp; RBAC
+      </button>
+      <button class={['vtab', subTab === 'sftp' && 'active']} onclick={() => { subTab = 'sftp'; loadSftp(); }}>
+        SFTP Chroot Accounts
+      </button>
+    </div>
+  </div>
+
+  {#if subTab === 'sftp'}
+    {#if sftpMsg}<div class="alert-info">{sftpMsg}</div>{/if}
+    {#if sftpErr}<div class="alert-danger">{sftpErr}</div>{/if}
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="row-between" style="margin-bottom: 12px;">
+          <h2 class="section-title" style="margin: 0;">Akun SFTP Chroot ({sftpAccounts.length})</h2>
+          <button class="btn btn-sm" onclick={loadSftp}>Refresh</button>
+        </div>
+        {#if !sftpAccounts.length}
+          <div class="muted" style="font-size: 12.5px;">
+            Belum ada akun SFTP Chroot. Akun SFTP terkunci pada folder website tanpa akses shell SSH.
+          </div>
+        {:else}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Chroot Dir</th>
+                  <th>Mode</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each sftpAccounts as acc}
+                  <tr>
+                    <td class="mono"><strong>{acc.username}</strong></td>
+                    <td class="mono muted" style="font-size: 12px;">{acc.root_dir}</td>
+                    <td>
+                      <span class={acc.readonly ? 'badge-warn' : 'badge-ok'}>
+                        {acc.readonly ? 'Read-Only' : 'Read/Write'}
+                      </span>
+                    </td>
+                    <td>
+                      <div style="display: flex; gap: 5px; flex-wrap: wrap;">
+                        <button class="btn btn-sm" onclick={() => copySftpCmd(acc)}>Copy sftp</button>
+                        <button class="btn btn-sm" onclick={() => resetSftpPass(acc)}>Password</button>
+                        <button class="btn btn-sm btn-danger" onclick={() => deleteSftp(acc)}>Hapus</button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Buat Akun SFTP Chroot Baru</h2>
+        <form class="stack" onsubmit={createSftp}>
+          <label class="field">
+            <span>Username (mis. sftp_client1)</span>
+            <input class="input mono" bind:value={sftpUser} required minlength="3" />
+          </label>
+          <label class="field">
+            <span>Password (min. 8 karakter)</span>
+            <input class="input mono" type="password" bind:value={sftpPass} required minlength="8" />
+          </label>
+          <label class="field">
+            <span>Chroot Directory (/www/wwwroot/..., /var/www/..., /opt/...)</span>
+            <input class="input mono" placeholder="/www/wwwroot/example.com" bind:value={sftpRoot} required />
+          </label>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
+            <input type="checkbox" bind:checked={sftpReadonly} />
+            <span>Mode Read-Only (`internal-sftp -R`)</span>
+          </label>
+          <button class="btn btn-primary" type="submit" disabled={sftpBusy}>
+            {sftpBusy ? 'Membuat...' : 'Buat Akun SFTP'}
+          </button>
+        </form>
+      </div>
+    </div>
+  {:else}
   <div class="grid-2">
     <div class="card">
       <h2 class="section-title">2FA Authenticator (TOTP RFC 6238)</h2>
@@ -316,9 +485,17 @@
       </div>
     </div>
   {/if}
+  {/if}
 </div>
 
 <style>
+  .vtab {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    padding: 6px 12px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
+  }
+  .vtab.active {
+    background: var(--bg-elev, #27272a); color: var(--text, #fafafa); border-color: var(--accent, #38bdf8);
+  }
   .stack { display: flex; flex-direction: column; gap: 14px; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
   .grid-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }

@@ -1,5 +1,5 @@
 use super::{
-    err_resp, extract_claims, require_admin, require_operator, AuditQuery, LogQuery,
+    err_resp, extract_claims, require_admin, require_operator, AuditQuery, LogQuery, MetricsQuery,
     ServiceLimitsRequest,
 };
 use crate::modules::{monitor, systemd, terminal};
@@ -196,6 +196,58 @@ pub(super) async fn service_limits(
     }
 }
 
+pub(super) async fn list_managed_apps(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(serde_json::json!({ "apps": systemd::list_managed_apps().await })).into_response()
+}
+
+pub(super) async fn create_managed_app(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<systemd::CreateAppServiceRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let slug = payload.slug.clone();
+    match systemd::create_or_update_managed_app(payload).await {
+        Ok((unit, msg)) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_SERVICE_SAVE", &unit, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "unit": unit, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_SERVICE_SAVE", &slug, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn delete_managed_app(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match systemd::delete_managed_app(&slug).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_SERVICE_DELETE", &slug, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_SERVICE_DELETE", &slug, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
 pub(super) async fn terminal_ws(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -229,5 +281,49 @@ pub(super) async fn audit_logs(
     match state.db.list_audit_logs(limit) {
         Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn system_metrics(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<MetricsQuery>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let range = q.range.unwrap_or_else(|| "24h".to_string());
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || monitor::query_metrics_history(&db, &range)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn system_metrics_clear(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || monitor::clear_metrics_history(&db)).await {
+        Ok(Ok(deleted)) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "METRICS_CLEAR",
+                "metric_samples",
+                "OK",
+                &format!("{} sampel historis dihapus", deleted),
+            );
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

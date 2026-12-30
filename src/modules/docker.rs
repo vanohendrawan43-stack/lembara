@@ -380,3 +380,111 @@ pub async fn delete_stack(data_dir: &Path, name: &str) -> Result<(), String> {
     let _ = run_compose(&dir, &["down"]).await;
     fs::remove_dir_all(&dir).map_err(|e| format!("Gagal menghapus folder stack: {}", e))
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DockerCatalogApp {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub default_port: String,
+    pub compose_yaml: String,
+}
+
+pub fn list_catalog_apps() -> Vec<DockerCatalogApp> {
+    vec![
+        DockerCatalogApp {
+            id: "uptime-kuma".into(),
+            name: "Uptime Kuma".into(),
+            category: "Monitoring".into(),
+            description: "Monitoring uptime HTTP/TCP/Ping self-hosted dengan alert Telegram & Discord.".into(),
+            default_port: "127.0.0.1:3001".into(),
+            compose_yaml: "services:\n  uptime-kuma:\n    image: louislam/uptime-kuma:1\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:3001:3001\"\n    volumes:\n      - uptime_kuma_data:/app/data\nvolumes:\n  uptime_kuma_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "n8n".into(),
+            name: "n8n Automation".into(),
+            category: "Automation".into(),
+            description: "Workflow automation node-based untuk integrasi API, webhook, dan AI agent.".into(),
+            default_port: "127.0.0.1:5678".into(),
+            compose_yaml: "services:\n  n8n:\n    image: docker.n8n.io/n8nio/n8n:latest\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:5678:5678\"\n    environment:\n      - GENERIC_TIMEZONE=Asia/Jakarta\n    volumes:\n      - n8n_data:/home/node/.n8n\nvolumes:\n  n8n_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "minio".into(),
+            name: "MinIO S3 Storage".into(),
+            category: "Storage".into(),
+            description: "Object storage kompatibel S3 — langsung siap dipakai untuk Cloud Backup LEMBARA.".into(),
+            default_port: "127.0.0.1:9000 / 9001".into(),
+            compose_yaml: "services:\n  minio:\n    image: minio/minio:latest\n    command: server /data --console-address \":9001\"\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:9000:9000\"\n      - \"127.0.0.1:9001:9001\"\n    environment:\n      - MINIO_ROOT_USER=lembaraadmin\n      - MINIO_ROOT_PASSWORD=GantiPasswordKuat123!\n    volumes:\n      - minio_data:/data\nvolumes:\n  minio_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "gitea".into(),
+            name: "Gitea Git Server".into(),
+            category: "DevOps".into(),
+            description: "Self-hosted Git server super ringan (Go) untuk private repository & CI/CD.".into(),
+            default_port: "127.0.0.1:3002".into(),
+            compose_yaml: "services:\n  gitea:\n    image: gitea/gitea:latest\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:3002:3000\"\n    volumes:\n      - gitea_data:/data\nvolumes:\n  gitea_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "redis7".into(),
+            name: "Redis 7 Standalone".into(),
+            category: "Cache / DB".into(),
+            description: "In-memory cache & queue Redis 7 dengan AOF persistence dan memori terkendali.".into(),
+            default_port: "127.0.0.1:6379".into(),
+            compose_yaml: "services:\n  redis:\n    image: redis:7-alpine\n    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:6379:6379\"\n    volumes:\n      - redis_data:/data\nvolumes:\n  redis_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "postgres-adminer".into(),
+            name: "PostgreSQL 16 + Adminer".into(),
+            category: "Database".into(),
+            description: "PostgreSQL 16 Alpine lengkap dengan antarmuka web Adminer di port lokal.".into(),
+            default_port: "127.0.0.1:5432 / 8085".into(),
+            compose_yaml: "services:\n  postgres:\n    image: postgres:16-alpine\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:5432:5432\"\n    environment:\n      - POSTGRES_USER=postgres\n      - POSTGRES_PASSWORD=GantiPasswordPg123!\n      - POSTGRES_DB=appdb\n    volumes:\n      - pg_data:/var/lib/postgresql/data\n  adminer:\n    image: adminer:latest\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:8085:8080\"\nvolumes:\n  pg_data:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "wordpress-mariadb".into(),
+            name: "WordPress + MariaDB".into(),
+            category: "CMS".into(),
+            description: "Stack WordPress siap produksi dengan database MariaDB terisolasi.".into(),
+            default_port: "127.0.0.1:8086".into(),
+            compose_yaml: "services:\n  wp_db:\n    image: mariadb:11\n    restart: unless-stopped\n    environment:\n      - MARIADB_ROOT_PASSWORD=GantiRootPass123!\n      - MARIADB_DATABASE=wordpress\n      - MARIADB_USER=wpuser\n      - MARIADB_PASSWORD=GantiWpPass123!\n    volumes:\n      - wp_db_data:/var/lib/mysql\n  wordpress:\n    image: wordpress:latest\n    depends_on:\n      - wp_db\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:8086:80\"\n    environment:\n      - WORDPRESS_DB_HOST=wp_db\n      - WORDPRESS_DB_USER=wpuser\n      - WORDPRESS_DB_PASSWORD=GantiWpPass123!\n      - WORDPRESS_DB_NAME=wordpress\n    volumes:\n      - wp_html:/var/www/html\nvolumes:\n  wp_db_data:\n  wp_html:\n".into(),
+        },
+        DockerCatalogApp {
+            id: "umami".into(),
+            name: "Umami Analytics".into(),
+            category: "Analytics".into(),
+            description: "Web analytics ringan, privacy-first, pengganti Google Analytics.".into(),
+            default_port: "127.0.0.1:3003".into(),
+            compose_yaml: "services:\n  umami_db:\n    image: postgres:16-alpine\n    restart: unless-stopped\n    environment:\n      - POSTGRES_DB=umami\n      - POSTGRES_USER=umami\n      - POSTGRES_PASSWORD=GantiUmamiPass123!\n    volumes:\n      - umami_db_data:/var/lib/postgresql/data\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    depends_on:\n      - umami_db\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:3003:3000\"\n    environment:\n      - DATABASE_URL=postgresql://umami:GantiUmamiPass123!@umami_db:5432/umami\n      - APP_SECRET=ganti-dengan-secret-acak-panjang\nvolumes:\n  umami_db_data:\n".into(),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_docker_catalog_apps_all_localhost_bound() {
+        let apps = list_catalog_apps();
+        assert_eq!(apps.len(), 8);
+        for app in apps {
+            assert!(!app.compose_yaml.contains("0.0.0.0:"), "App {} exposes 0.0.0.0", app.id);
+            let port_lines: Vec<&str> = app
+                .compose_yaml
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("- \"") && l.contains(':'))
+                .collect();
+            assert!(!port_lines.is_empty(), "App {} missing port mapping", app.id);
+            for pl in port_lines {
+                assert!(
+                    pl.starts_with("- \"127.0.0.1:"),
+                    "App {} port '{}' must bind to 127.0.0.1",
+                    app.id,
+                    pl
+                );
+            }
+        }
+    }
+}

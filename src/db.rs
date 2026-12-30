@@ -135,15 +135,95 @@ impl Database {
                 host TEXT NOT NULL DEFAULT '127.0.0.1',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS file_trash (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_path TEXT NOT NULL,
+                trash_path TEXT NOT NULL,
+                is_dir INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                deleted_by TEXT NOT NULL,
+                deleted_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS website_profiles (
+                domain TEXT PRIMARY KEY,
+                vhost_file TEXT NOT NULL,
+                site_type TEXT NOT NULL DEFAULT 'proxy',
+                root_path TEXT NOT NULL DEFAULT '',
+                upstream TEXT NOT NULL DEFAULT '',
+                php_version TEXT NOT NULL DEFAULT '',
+                rewrite_preset TEXT NOT NULL DEFAULT 'none',
+                force_https INTEGER NOT NULL DEFAULT 0,
+                gzip_enabled INTEGER NOT NULL DEFAULT 1,
+                anti_hotlink INTEGER NOT NULL DEFAULT 0,
+                basic_auth_enabled INTEGER NOT NULL DEFAULT 0,
+                client_max_body_mb INTEGER NOT NULL DEFAULT 50,
+                proxy_read_timeout_secs INTEGER NOT NULL DEFAULT 120,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS metric_samples (
+                ts INTEGER PRIMARY KEY,
+                cpu_pct REAL NOT NULL,
+                mem_pct REAL NOT NULL,
+                load_1m REAL NOT NULL,
+                disk_pct REAL NOT NULL,
+                net_rx_bps INTEGER NOT NULL DEFAULT 0,
+                net_tx_bps INTEGER NOT NULL DEFAULT 0,
+                disk_read_bps INTEGER NOT NULL DEFAULT 0,
+                disk_write_bps INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS background_tasks (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL DEFAULT 0,
+                output TEXT NOT NULL DEFAULT '',
+                started_by TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS tamper_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                root_path TEXT NOT NULL UNIQUE,
+                whitelist_subdirs TEXT NOT NULL DEFAULT 'uploads,storage,cache,tmp',
+                locked INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sftp_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                root_dir TEXT NOT NULL,
+                readonly INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Gagal inisialisasi skema SQLite: {}", e))?;
 
-        // Safe idempotent migrations for 2FA TOTP & cluster TLS fingerprint columns on existing databases
+        // Safe idempotent migrations for 2FA TOTP, cluster TLS fingerprint & cron presets on existing databases
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
             "ALTER TABLE cluster_nodes ADD COLUMN tls_fingerprint TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cron_jobs ADD COLUMN job_type TEXT NOT NULL DEFAULT 'shell'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cron_jobs ADD COLUMN preset_config TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cron_jobs ADD COLUMN retention_count INTEGER NOT NULL DEFAULT 7",
             [],
         );
 

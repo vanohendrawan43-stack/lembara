@@ -1,9 +1,9 @@
 use super::{
-    err_resp, extract_claims, require_admin, require_operator, PanelExportQuery,
-    PanelImportPayload, SystemLogsQuery,
+    err_resp, extract_claims, require_admin, require_operator, CloudDeleteObjectRequest,
+    CloudUploadRequest, PanelExportQuery, PanelImportPayload, SystemLogsQuery,
 };
 use crate::auth::constant_time_eq;
-use crate::modules::{audit, cron, deploy, logs, monitor, nodes, notify, store};
+use crate::modules::{audit, cloud_backup, cron, deploy, docker, logs, monitor, nodes, notify, php, store, systemd, tasks, tuner};
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
@@ -45,6 +45,226 @@ pub(super) async fn node_telemetry(State(state): State<AppState>, headers: Heade
             .into_response()
         }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+fn verify_node_token(headers: &HeaderMap, state: &AppState) -> bool {
+    let provided = headers
+        .get("X-Lembara-Node-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    constant_time_eq(provided, &state.config.node_token)
+}
+
+pub(super) async fn node_services(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !verify_node_token(&headers, &state) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Node token tidak valid");
+    }
+    let services = systemd::list_services().await;
+    let apps = systemd::list_managed_apps().await;
+    Json(serde_json::json!({
+        "supported": services.supported,
+        "services": services.services,
+        "apps": apps,
+        "message": services.message,
+    }))
+    .into_response()
+}
+
+pub(super) async fn node_service_control(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((unit, action_str)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !verify_node_token(&headers, &state) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Node token tidak valid");
+    }
+    let Some(action) = systemd::ServiceAction::parse(&action_str) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Aksi service tidak valid");
+    };
+    match systemd::control_service(&unit, action).await {
+        Ok(msg) => {
+            state.db.log_audit(
+                "cluster-master",
+                &addr.ip().to_string(),
+                "CLUSTER_REMOTE_SERVICE",
+                &format!("{}:{}", unit, action.as_str()),
+                "OK",
+                &msg,
+            );
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(
+                "cluster-master",
+                &addr.ip().to_string(),
+                "CLUSTER_REMOTE_SERVICE",
+                &format!("{}:{}", unit, action.as_str()),
+                "FAILED",
+                &e,
+            );
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn node_containers(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !verify_node_token(&headers, &state) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Node token tidak valid");
+    }
+    Json(docker::list_containers().await).into_response()
+}
+
+pub(super) async fn node_container_control(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((cid, action)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !verify_node_token(&headers, &state) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Node token tidak valid");
+    }
+    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+        return err_resp(StatusCode::BAD_REQUEST, "Aksi container tidak valid");
+    }
+    match docker::control_container(&cid, &action).await {
+        Ok(msg) => {
+            state.db.log_audit(
+                "cluster-master",
+                &addr.ip().to_string(),
+                "CLUSTER_REMOTE_DOCKER",
+                &format!("{}:{}", cid, action),
+                "OK",
+                &msg,
+            );
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(
+                "cluster-master",
+                &addr.ip().to_string(),
+                "CLUSTER_REMOTE_DOCKER",
+                &format!("{}:{}", cid, action),
+                "FAILED",
+                &e,
+            );
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn cluster_node_services(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let Some(node) = nodes::get_node(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        id,
+    )
+    .ok()
+    .flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "Node tidak ditemukan");
+    };
+    match nodes::fetch_node_services(&node).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+pub(super) async fn cluster_node_service_control(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path((id, unit, action)): Path<(i64, String, String)>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(node) = nodes::get_node(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        id,
+    )
+    .ok()
+    .flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "Node tidak ditemukan");
+    };
+    let target = format!("{}:{}:{}", node.name, unit, action);
+    match nodes::control_node_service(&node, &unit, &action).await {
+        Ok(val) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLUSTER_PROXY_SERVICE", &target, "OK", "Remote service action");
+            Json(val).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLUSTER_PROXY_SERVICE", &target, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn cluster_node_containers(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let Some(node) = nodes::get_node(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        id,
+    )
+    .ok()
+    .flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "Node tidak ditemukan");
+    };
+    match nodes::fetch_node_containers(&node).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+pub(super) async fn cluster_node_container_control(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path((id, cid, action)): Path<(i64, String, String)>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(node) = nodes::get_node(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        id,
+    )
+    .ok()
+    .flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "Node tidak ditemukan");
+    };
+    let target = format!("{}:{}:{}", node.name, cid, action);
+    match nodes::control_node_container(&node, &cid, &action).await {
+        Ok(val) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLUSTER_PROXY_DOCKER", &target, "OK", "Remote docker action");
+            Json(val).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLUSTER_PROXY_DOCKER", &target, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
     }
 }
 
@@ -285,7 +505,11 @@ pub(super) async fn panel_import(
         Err(resp) => return resp,
     };
     let mut imported = 0usize;
-    if let Some(alert_cfg) = payload.alerts {
+    if let Some(mut alert_cfg) = payload.alerts {
+        if alert_cfg.bearer_token.trim().is_empty() {
+            let existing_alert = notify::load_config(&state.db);
+            alert_cfg.bearer_token = existing_alert.bearer_token;
+        }
         if notify::save_config(&state.db, &alert_cfg).is_ok() {
             imported += 1;
         }
@@ -391,5 +615,338 @@ pub(super) async fn alerts_test(
             state.db.log_audit(&claims.sub, &addr.ip().to_string(), "ALERT_TEST", &cfg.provider, "FAILED", &e);
             err_resp(StatusCode::BAD_REQUEST, e)
         }
+    }
+}
+
+pub(super) async fn tasks_list(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match tasks::list_tasks(&state.db, 30) {
+        Ok(list) => {
+            let running_count = list.iter().filter(|t| t.status == "running").count();
+            Json(serde_json::json!({ "tasks": list, "running_count": running_count })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn tasks_get(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match tasks::get_task(&state.db, &id) {
+        Ok(Some(task)) => Json(task).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Task tidak ditemukan"),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn tasks_clear(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match tasks::clear_finished_tasks(&state.db) {
+        Ok(deleted) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "TASKS_CLEAR",
+                "background_tasks",
+                "OK",
+                &format!("{} riwayat task dibersihkan", deleted),
+            );
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn cloud_get_config(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    Json(cloud_backup::load_config_view(&state.db)).into_response()
+}
+
+pub(super) async fn cloud_save_config(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<cloud_backup::SaveCloudS3Request>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cloud_backup::save_config(&state.db, state.config.effective_vault_key(), payload) {
+        Ok(view) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "CLOUD_CONFIG_SAVE",
+                &view.bucket,
+                "OK",
+                "Konfigurasi Cloud Backup S3/R2 disimpan",
+            );
+            Json(serde_json::json!({ "ok": true, "config": view })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn cloud_test(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cloud_backup::test_connection(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+    )
+    .await
+    {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLOUD_TEST", "s3", "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "CLOUD_TEST", "s3", "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn cloud_objects(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    match cloud_backup::list_remote_objects(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+    )
+    .await
+    {
+        Ok(objects) => Json(serde_json::json!({ "objects": objects })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn cloud_upload(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<CloudUploadRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let local_path = match cloud_backup::resolve_local_backup_path(
+        &state.config.data_dir,
+        payload.source.trim(),
+        payload.filename.trim(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let title = format!("Upload Cloud: {}", payload.filename.trim());
+    let task_id = match tasks::create_task(&state.db, "cloud_upload", &title, &claims.sub) {
+        Ok(id) => id,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    state.db.log_audit(
+        &claims.sub,
+        &addr.ip().to_string(),
+        "CLOUD_UPLOAD",
+        payload.filename.trim(),
+        "OK",
+        &format!("Task {} dimulai", task_id),
+    );
+
+    let db = state.db.clone();
+    let primary_key = state.config.effective_vault_key().to_string();
+    let fallback_key = state.config.jwt_secret.clone();
+    let remote_name = format!("{}/{}", payload.source.trim(), payload.filename.trim());
+    let tid = task_id.clone();
+
+    tokio::spawn(async move {
+        tasks::update_progress(&db, &tid, 15, &format!("Menyiapkan streaming upload '{}'...", remote_name));
+        match cloud_backup::upload_file_to_s3(&db, &primary_key, &fallback_key, &local_path, &remote_name).await {
+            Ok(msg) => tasks::finish_task(&db, &tid, true, &msg),
+            Err(e) => tasks::finish_task(&db, &tid, false, &format!("ERROR: {}", e)),
+        }
+    });
+
+    Json(serde_json::json!({ "ok": true, "task_id": task_id })).into_response()
+}
+
+pub(super) async fn cloud_delete_object(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<CloudDeleteObjectRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cloud_backup::delete_remote_object(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        &payload.key,
+    )
+    .await
+    {
+        Ok(msg) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "CLOUD_OBJECT_DELETE",
+                payload.key.trim(),
+                "OK",
+                &msg,
+            );
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "CLOUD_OBJECT_DELETE",
+                payload.key.trim(),
+                "FAILED",
+                &e,
+            );
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn tuner_overview(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(tuner::get_overview()).into_response()
+}
+
+pub(super) async fn tuner_apply(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(app): Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let res = match app.trim().to_ascii_lowercase().as_str() {
+        "nginx" => match serde_json::from_value::<tuner::NginxTuning>(payload) {
+            Ok(cfg) => tuner::apply_nginx_tuning(cfg).await,
+            Err(e) => Err(format!("Payload Nginx tidak valid: {}", e)),
+        },
+        "mariadb" => match serde_json::from_value::<tuner::MariaDbTuning>(payload) {
+            Ok(cfg) => tuner::apply_mariadb_tuning(cfg).await,
+            Err(e) => Err(format!("Payload MariaDB tidak valid: {}", e)),
+        },
+        "redis" => match serde_json::from_value::<tuner::RedisTuning>(payload) {
+            Ok(cfg) => tuner::apply_redis_tuning(cfg).await,
+            Err(e) => Err(format!("Payload Redis tidak valid: {}", e)),
+        },
+        _ => Err("Target tuner harus 'nginx', 'mariadb', atau 'redis'".to_string()),
+    };
+    match res {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_TUNE", &app, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "APP_TUNE", &app, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn php_overview(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(php::get_php_overview().await).into_response()
+}
+
+pub(super) async fn php_install_extension(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<php::InstallPhpExtRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let target = format!("php{}-{}", payload.version.trim(), payload.extension.trim());
+    match php::start_install_php_extension(&state.db, &payload.version, &payload.extension, &claims.sub) {
+        Ok(task_id) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PHP_EXT_INSTALL", &target, "OK", &task_id);
+            Json(serde_json::json!({ "ok": true, "task_id": task_id })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn php_update_ini(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<php::PhpIniUpdateRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let ver = payload.version.clone();
+    match php::update_php_ini(payload).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PHP_INI_SAVE", &ver, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn php_control_fpm(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path((version, action)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let claims = match require_operator(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let target = format!("php{}-fpm:{}", version, action);
+    match php::control_php_fpm(&version, &action).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PHP_FPM_CTRL", &target, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }

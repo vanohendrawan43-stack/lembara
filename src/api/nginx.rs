@@ -1,11 +1,11 @@
 use super::{
     err_resp, extract_claims, require_admin, DeleteVhostRequest, IssueSslRequest, SaveVhostRequest,
-    VhostFileQuery,
+    SiteLogQuery, VhostFileQuery,
 };
 use crate::modules::nginx;
 use crate::state::AppState;
 use axum::{
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -187,4 +187,89 @@ pub(super) async fn nginx_ssl_renew(
     }
 }
 
-// --- LEMBARA DB Studio (phpMyAdmin Replacement & Credential Vault) ---
+pub(super) async fn nginx_php_versions(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(serde_json::json!({ "versions": nginx::list_php_fpm_sockets() })).into_response()
+}
+
+pub(super) async fn nginx_create_site(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<nginx::CreateSiteRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let domain = payload.domain.clone();
+    match nginx::create_site(&state.db, payload).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "NGINX_SITE_CREATE", &domain, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "NGINX_SITE_CREATE", &domain, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn nginx_get_site_settings(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(file): Path<String>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match nginx::get_site_settings(&state.db, &file) {
+        Ok(settings) => Json(settings).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn nginx_update_site_settings(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(file): Path<String>,
+    Json(payload): Json<nginx::UpdateSiteSettingsRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match nginx::update_site_settings(&state.db, &state.config.data_dir, &file, payload).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "NGINX_SITE_SETTINGS", &file, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "NGINX_SITE_SETTINGS", &file, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn nginx_site_logs(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(file): Path<String>,
+    Query(q): Query<SiteLogQuery>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let kind = q.kind.unwrap_or_else(|| "access".to_string());
+    let lines = q.lines.unwrap_or(200);
+    match tokio::task::spawn_blocking(move || nginx::read_site_logs(&file, &kind, lines)).await {
+        Ok(Ok((path, content))) => {
+            Json(serde_json::json!({ "path": path, "content": content })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}

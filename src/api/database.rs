@@ -644,3 +644,180 @@ pub(super) async fn db_kill_query(
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
+
+// --- PostgreSQL Endpoints ---
+
+pub(super) async fn pg_overview(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(crate::modules::pg_redis::pg_overview(&state.config.data_dir).await).into_response()
+}
+
+pub(super) async fn pg_create(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<crate::modules::pg_redis::PgCreateDbRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let name = payload.name.clone();
+    match crate::modules::pg_redis::pg_create_database(payload).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PG_CREATE_DB", &name, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn pg_drop(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match crate::modules::pg_redis::pg_drop_database(&name).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PG_DROP_DB", &name, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn pg_backup(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match crate::modules::pg_redis::pg_backup_database(&state.config.data_dir, &name).await {
+        Ok(bk) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PG_BACKUP", &name, "OK", &bk.name);
+            Json(serde_json::json!({ "ok": true, "backup": bk })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn pg_query(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<crate::modules::pg_redis::PgQueryRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let db_name = payload.database.clone();
+    match crate::modules::pg_redis::pg_run_query(payload).await {
+        Ok(res) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PG_QUERY", &db_name, "OK", &format!("{} rows", res.rows.len()));
+            Json(res).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// --- Redis Explorer Endpoints ---
+
+pub(super) async fn redis_overview(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<super::RedisConnQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let port = q.port.unwrap_or(6379);
+    Json(crate::modules::pg_redis::redis_overview(port, q.password.as_deref()).await).into_response()
+}
+
+pub(super) async fn redis_keys(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<super::RedisKeysQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let port = q.port.unwrap_or(6379);
+    let db = q.db.unwrap_or(0);
+    let pat = q.pattern.unwrap_or_else(|| "*".to_string());
+    let count = q.count.unwrap_or(100);
+    match crate::modules::pg_redis::redis_scan_keys(port, q.password.as_deref(), db, &pat, count).await {
+        Ok(keys) => Json(serde_json::json!({ "keys": keys })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn redis_get_key(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<super::RedisKeyQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    let port = q.port.unwrap_or(6379);
+    let db = q.db.unwrap_or(0);
+    match crate::modules::pg_redis::redis_get_key(port, q.password.as_deref(), db, &q.key).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn redis_delete_key(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<super::RedisDeleteKeyRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let port = payload.port.unwrap_or(6379);
+    let db = payload.db.unwrap_or(0);
+    match crate::modules::pg_redis::redis_delete_key(port, payload.password.as_deref(), db, &payload.key).await {
+        Ok(deleted) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "REDIS_DEL_KEY", &payload.key, "OK", &format!("db={} deleted={}", db, deleted));
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn redis_flush(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<super::RedisFlushRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let port = payload.port.unwrap_or(6379);
+    let db = payload.db.unwrap_or(0);
+    match crate::modules::pg_redis::redis_flush_db(port, payload.password.as_deref(), db).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "REDIS_FLUSHDB", &format!("port={} db={}", port, db), "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
