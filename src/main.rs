@@ -66,6 +66,18 @@ enum Commands {
     },
     /// Tampilkan informasi akses panel
     Info,
+    /// Cek atau perbarui binary LEMBARA dari GitHub Releases (dengan verifikasi SHA-256)
+    Update {
+        /// Hanya cek versi terbaru tanpa mengunduh/mengganti binary
+        #[arg(long)]
+        check: bool,
+        /// Override GitHub repo (format: owner/repo)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Override GitHub token (khusus repo Private)
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -99,6 +111,12 @@ async fn main() {
         }
         Commands::Info => {
             if let Err(e) = cmd_info(&cli.config, cli.data_dir) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Commands::Update { check, repo, token } => {
+            if let Err(e) = cmd_update(&cli.config, cli.data_dir, check, repo, token).await {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
@@ -191,6 +209,77 @@ fn cmd_info(config_path: &Path, data_dir: PathBuf) -> Result<(), String> {
     println!("URL Panel : {}://{}:{}{}", scheme, cfg.bind, cfg.port, cfg.normalized_entrance());
     println!("Allow IPs : {:?}", cfg.allow_ips);
     println!("Database  : {:?}", cfg.db_path());
+    Ok(())
+}
+
+async fn cmd_update(
+    config_path: &Path,
+    data_dir: PathBuf,
+    check_only: bool,
+    repo: Option<String>,
+    token: Option<String>,
+) -> Result<(), String> {
+    let (cfg, _) = LembaraConfig::load_or_create(config_path, data_dir)?;
+    let db = Database::open(&cfg.db_path())?;
+    let primary_key = cfg.effective_vault_key();
+
+    if check_only {
+        let info = modules::updater::check_for_update(
+            &db,
+            primary_key,
+            &cfg.jwt_secret,
+            repo.as_deref(),
+            token.as_deref(),
+        )
+        .await?;
+        println!("=== LEMBARA UPDATE CHECK ===");
+        println!("Repo      : {}", info.repo);
+        println!("Arch      : {} ({})", info.arch, info.asset_name);
+        println!("Terpasang : v{}", info.current_version);
+        println!("Terbaru   : {}", info.latest_version);
+        println!(
+            "Status    : {}",
+            if info.update_available {
+                "UPDATE TERSEDIA"
+            } else {
+                "Sudah versi terbaru"
+            }
+        );
+        return Ok(());
+    }
+
+    println!("Mengunduh & memverifikasi SHA-256 rilis terbaru LEMBARA...");
+    let res = modules::updater::apply_self_update(
+        &db,
+        primary_key,
+        &cfg.jwt_secret,
+        repo.as_deref(),
+        token.as_deref(),
+        None,
+    )
+    .await?;
+    println!(
+        "Update berhasil: v{} -> {} ({})",
+        res.from_version, res.to_version, res.binary_path
+    );
+    println!("SHA-256 : {}", res.sha256);
+    db.log_audit(
+        "local-cli",
+        "local-cli",
+        "CLI_SELF_UPDATE",
+        &res.to_version,
+        "OK",
+        &res.sha256,
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        println!("Merestart service lembara...");
+        let _ = tokio::process::Command::new("systemctl")
+            .args(["restart", "lembara"])
+            .status()
+            .await;
+    }
     Ok(())
 }
 

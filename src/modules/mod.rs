@@ -20,4 +20,5 @@ pub mod systemd;
 pub mod tasks;
 pub mod terminal;
 pub mod tuner;
+pub mod updater;
 pub mod wireguard;

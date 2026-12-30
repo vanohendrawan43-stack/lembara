@@ -504,7 +504,7 @@
           <div class="mono" style="font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
             {user.username}
           </div>
-          <div class="muted" style="font-size: 11px;">role: {user.role}</div>
+          <div class="muted mono" style="font-size: 11px;">role: {user.role} · v{user.version}</div>
         </div>
         <button class="btn btn-sm" onclick={handleLogout}>Logout</button>
       </div>

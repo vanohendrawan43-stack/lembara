@@ -399,6 +399,12 @@ pub fn api_router() -> Router<AppState> {
         .route("/system/kill/{pid}", post(system::system_kill_pid))
         .route("/system/metrics", get(system::system_metrics))
         .route("/system/metrics/clear", post(system::system_metrics_clear))
+        .route(
+            "/system/update/config",
+            get(cluster::update_get_config).post(cluster::update_save_config),
+        )
+        .route("/system/update/check", get(cluster::update_check))
+        .route("/system/update/apply", post(cluster::update_apply))
         .route("/services", get(system::list_services))
         .route("/services/apps", get(system::list_managed_apps).post(system::create_managed_app))
         .route("/services/apps/{slug}/delete", post(system::delete_managed_app))

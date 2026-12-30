@@ -3,7 +3,7 @@ use super::{
     CloudUploadRequest, PanelExportQuery, PanelImportPayload, SystemLogsQuery,
 };
 use crate::auth::constant_time_eq;
-use crate::modules::{audit, cloud_backup, cron, deploy, docker, logs, monitor, nodes, notify, php, store, systemd, tasks, tuner};
+use crate::modules::{audit, cloud_backup, cron, deploy, docker, logs, monitor, nodes, notify, php, store, systemd, tasks, tuner, updater};
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
@@ -948,5 +948,121 @@ pub(super) async fn php_control_fpm(
             Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// --- Self-Updater Endpoints ---
+
+pub(super) async fn update_get_config(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
+    }
+    Json(updater::load_config_view(&state.db)).into_response()
+}
+
+pub(super) async fn update_save_config(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(payload): Json<updater::SaveUpdaterConfigRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match updater::save_config(&state.db, state.config.effective_vault_key(), payload) {
+        Ok(view) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "UPDATER_CONFIG_SAVE",
+                &view.repo,
+                "OK",
+                if view.has_token { "Repo + token terenkripsi disimpan" } else { "Repo disimpan (public)" },
+            );
+            Json(serde_json::json!({ "ok": true, "config": view })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn update_check(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match updater::check_for_update(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn update_apply(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let task_id = tasks::create_task(
+        &state.db,
+        "self_update",
+        "Self-Update Panel LEMBARA",
+        &claims.sub,
+    )
+    .ok();
+    if let Some(ref tid) = task_id {
+        tasks::update_progress(&state.db, tid, 20, "Mengunduh rilis terbaru & verifikasi SHA-256...");
+    }
+
+    match updater::apply_self_update(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(res) => {
+            let detail = format!("{} -> {} (sha256: {})", res.from_version, res.to_version, &res.sha256[..16]);
+            if let Some(ref tid) = task_id {
+                tasks::finish_task(&state.db, tid, true, &format!("Update selesai: {}. Restarting service...", detail));
+            }
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "PANEL_SELF_UPDATE",
+                &res.to_version,
+                "OK",
+                &detail,
+            );
+            updater::schedule_service_restart();
+            Json(res).into_response()
+        }
+        Err(e) => {
+            if let Some(ref tid) = task_id {
+                tasks::finish_task(&state.db, tid, false, &format!("ERROR: {}", e));
+            }
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                "PANEL_SELF_UPDATE",
+                "lembara",
+                "FAILED",
+                &e,
+            );
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
     }
 }

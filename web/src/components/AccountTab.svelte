@@ -1,9 +1,119 @@
 <script>
   import { onMount } from 'svelte';
-  import { apiFetch, apiUrl, copyToClipboard, triggerDownload } from '../lib/api.js';
+  import { apiFetch, apiUrl, copyToClipboard, formatBytes, triggerDownload } from '../lib/api.js';
 
   let { user, onUserRefresh } = $props();
-  let subTab = $state('account'); // account | sftp
+  let subTab = $state('account'); // account | sftp | update
+
+  // Update Panel (Self-Updater)
+  let updCfg = $state({
+    repo: 'vanohendrawan43-stack/lembara',
+    has_token: false,
+    current_version: '2.0.0',
+    arch: '',
+  });
+  let updTokenInput = $state('');
+  let updCheck = $state(null);
+  let updMsg = $state('');
+  let updErr = $state('');
+  let updBusy = $state('');
+
+  const CLI_UPDATE_CMD = 'sudo lembara --config /etc/lembara/lembara.toml --data-dir /var/lib/lembara update';
+
+  async function loadUpdaterConfig() {
+    updErr = '';
+    try {
+      if (user?.role === 'admin') {
+        updCfg = await apiFetch('/system/update/config');
+      }
+    } catch (e) {
+      updErr = e.message;
+    }
+  }
+
+  async function saveUpdaterConfig(e) {
+    e.preventDefault();
+    updMsg = '';
+    updErr = '';
+    updBusy = 'save';
+    try {
+      const res = await apiFetch('/system/update/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          repo: updCfg.repo.trim(),
+          github_token: updTokenInput.trim() || null,
+          clear_token: false,
+        }),
+      });
+      updCfg = res.config || updCfg;
+      updTokenInput = '';
+      updMsg = 'Konfigurasi repository & token GitHub berhasil disimpan.';
+    } catch (err) {
+      updErr = err.message;
+    } finally {
+      updBusy = '';
+    }
+  }
+
+  async function clearUpdaterToken() {
+    updMsg = '';
+    updErr = '';
+    updBusy = 'clear';
+    try {
+      const res = await apiFetch('/system/update/config', {
+        method: 'POST',
+        body: JSON.stringify({ repo: updCfg.repo.trim(), clear_token: true }),
+      });
+      updCfg = res.config || updCfg;
+      updMsg = 'GitHub token dihapus (mode repository publik).';
+    } catch (err) {
+      updErr = err.message;
+    } finally {
+      updBusy = '';
+    }
+  }
+
+  async function checkPanelUpdate() {
+    updMsg = '';
+    updErr = '';
+    updBusy = 'check';
+    try {
+      updCheck = await apiFetch('/system/update/check');
+      if (!updCheck.update_available) {
+        updMsg = `LEMBARA sudah berada di versi terbaru (v${updCheck.current_version}).`;
+      }
+    } catch (err) {
+      updErr = err.message;
+    } finally {
+      updBusy = '';
+    }
+  }
+
+  async function applyPanelUpdate() {
+    if (!confirm(`Unduh, verifikasi SHA-256, dan perbarui LEMBARA ke ${updCheck?.latest_version || 'versi terbaru'}? Panel akan restart otomatis.`)) return;
+    updMsg = 'Mengunduh binary, memverifikasi SHA-256, dan melakukan sanity check...';
+    updErr = '';
+    updBusy = 'apply';
+    try {
+      const res = await apiFetch('/system/update/apply', { method: 'POST' });
+      if (res.ok) {
+        updMsg = `Update berhasil (v${res.from_version} -> ${res.to_version})! Panel sedang restart, halaman akan dimuat ulang otomatis dalam 5 detik...`;
+        setTimeout(() => {
+          window.location.reload();
+        }, 5000);
+      }
+    } catch (err) {
+      updMsg = '';
+      updErr = err.message;
+    } finally {
+      updBusy = '';
+    }
+  }
+
+  async function copyCliUpdate() {
+    const ok = await copyToClipboard(CLI_UPDATE_CMD);
+    updMsg = ok ? 'Perintah CLI update disalin ke clipboard.' : 'Gagal menyalin perintah CLI.';
+  }
 
   // SFTP Chroot Accounts
   let sftpAccounts = $state([]);
@@ -251,10 +361,114 @@
       <button class={['vtab', subTab === 'sftp' && 'active']} onclick={() => { subTab = 'sftp'; loadSftp(); }}>
         SFTP Chroot Accounts
       </button>
+      <button class={['vtab', subTab === 'update' && 'active']} onclick={() => { subTab = 'update'; loadUpdaterConfig(); }}>
+        Update Panel
+      </button>
     </div>
   </div>
 
-  {#if subTab === 'sftp'}
+  {#if subTab === 'update'}
+    {#if updMsg}<div class="alert-info">{updMsg}</div>{/if}
+    {#if updErr}<div class="alert-danger">{updErr}</div>{/if}
+
+    <div class="grid-2">
+      <div class="card stack">
+        <div class="row-between" style="flex-wrap: wrap;">
+          <div>
+            <h2 class="section-title" style="margin: 0;">Status Versi LEMBARA</h2>
+            <div class="muted mono" style="font-size: 12px;">
+              Terpasang: <strong>v{user?.version || updCfg.current_version}</strong>
+              {#if updCfg.arch} · Arch: <strong>{updCfg.arch}</strong>{/if}
+            </div>
+          </div>
+          <button class="btn btn-primary btn-sm" disabled={updBusy !== ''} onclick={checkPanelUpdate}>
+            {updBusy === 'check' ? 'Memeriksa...' : 'Cek Update Sekarang'}
+          </button>
+        </div>
+
+        {#if updCheck}
+          <div class="upd-box">
+            <div class="row-between" style="margin-bottom: 8px; flex-wrap: wrap;">
+              <div>
+                <strong class="mono">{updCheck.release_name || updCheck.latest_version}</strong>
+                <div class="muted mono" style="font-size: 11px;">
+                  {updCheck.asset_name} ({formatBytes(updCheck.asset_size)}) · {updCheck.published_at ? updCheck.published_at.slice(0, 10) : '-'}
+                </div>
+              </div>
+              <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                {#if updCheck.has_checksum}
+                  <span class="badge badge-ok">SHA-256 Verified</span>
+                {/if}
+                <span class="badge {updCheck.update_available ? 'badge-warn' : 'badge-ok'}">
+                  {updCheck.update_available ? `Update Tersedia (${updCheck.latest_version})` : 'Versi Terbaru'}
+                </span>
+              </div>
+            </div>
+
+            {#if updCheck.release_notes}
+              <pre class="notes-box mono">{updCheck.release_notes}</pre>
+            {/if}
+
+            {#if user?.role === 'admin'}
+              <div style="margin-top: 10px;">
+                <button
+                  class="btn btn-primary"
+                  disabled={updBusy !== '' || !updCheck.has_checksum || updCheck.asset_size === 0}
+                  onclick={applyPanelUpdate}
+                >
+                  {updBusy === 'apply'
+                    ? 'Mengunduh & Memverifikasi SHA-256...'
+                    : `↑ Update Panel Sekarang (1-Klik) → ${updCheck.latest_version}`}
+                </button>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="upd-box">
+          <div class="row-between" style="margin-bottom: 6px;">
+            <span class="muted" style="font-size: 12px;">Atau jalankan update manual via SSH CLI:</span>
+            <button class="btn btn-sm" onclick={copyCliUpdate}>Salin CLI</button>
+          </div>
+          <code class="mono" style="font-size: 11.5px; word-break: break-all;">{CLI_UPDATE_CMD}</code>
+        </div>
+      </div>
+
+      {#if user?.role === 'admin'}
+        <div class="card">
+          <h2 class="section-title">Konfigurasi GitHub Releases</h2>
+          <form class="stack" onsubmit={saveUpdaterConfig}>
+            <label class="field">
+              <span>GitHub Repository (owner/repo)</span>
+              <input class="input mono" bind:value={updCfg.repo} placeholder="vanohendrawan43-stack/lembara" required />
+            </label>
+            <label class="field">
+              <span>
+                GitHub Personal Access Token (opsional, khusus repo Private)
+                {#if updCfg.has_token}<span class="badge badge-ok" style="margin-left: 6px;">Tersimpan Terenkripsi</span>{/if}
+              </span>
+              <input
+                class="input mono"
+                type="password"
+                bind:value={updTokenInput}
+                placeholder={updCfg.has_token ? '•••••••• (kosongkan jika tidak diubah)' : 'ghp_... / github_pat_...'}
+              />
+            </label>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button class="btn btn-primary" type="submit" disabled={updBusy !== ''}>
+                {updBusy === 'save' ? 'Menyimpan...' : 'Simpan Konfigurasi'}
+              </button>
+              {#if updCfg.has_token}
+                <button class="btn btn-danger" type="button" disabled={updBusy !== ''} onclick={clearUpdaterToken}>
+                  Hapus Token
+                </button>
+              {/if}
+            </div>
+          </form>
+        </div>
+      {/if}
+    </div>
+  {:else if subTab === 'sftp'}
     {#if sftpMsg}<div class="alert-info">{sftpMsg}</div>{/if}
     {#if sftpErr}<div class="alert-danger">{sftpErr}</div>{/if}
 
@@ -506,6 +720,13 @@
   .secret-box {
     background: #09090b; border: 1px solid var(--border-strong); border-radius: 7px;
     padding: 10px 12px; font-size: 14px; letter-spacing: 0.14em; color: #34d399; word-break: break-all;
+  }
+  .upd-box {
+    padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);
+  }
+  .notes-box {
+    margin: 8px 0 0; padding: 10px; background: #09090b; border: 1px solid var(--border);
+    border-radius: 6px; font-size: 11.5px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: #d4d4d8;
   }
   .alert-danger {
     padding: 9px 12px; border-radius: 7px; font-size: 12.5px; margin-bottom: 10px;

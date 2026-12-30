@@ -389,6 +389,7 @@ pub fn encode_resp_command(args: &[&str]) -> Vec<u8> {
 pub const MAX_RESP_BULK_BYTES: usize = 16 * 1024 * 1024; // 16 MB anti-OOM limit
 pub const MAX_RESP_ARRAY_LEN: usize = 10_000;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_resp_value(buf: &[u8]) -> Result<(RespValue, usize), String> {
     if buf.is_empty() {
         return Err("Buffer RESP kosong".to_string());

@@ -1726,6 +1726,7 @@ pub async fn update_site_settings(
     file: &str,
     req: UpdateSiteSettingsRequest,
 ) -> Result<String, String> {
+    let _ = data_dir;
     let raw = read_vhost_raw(file)?;
     let parsed = parse_vhost_info(file, Path::new(file), &raw);
     let domain = parsed
