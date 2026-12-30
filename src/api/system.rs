@@ -1,0 +1,233 @@
+use super::{
+    err_resp, extract_claims, require_admin, require_operator, AuditQuery, LogQuery,
+    ServiceLimitsRequest,
+};
+use crate::modules::{monitor, systemd, terminal};
+use crate::state::AppState;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path, Query, State,
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use axum_extra::extract::cookie::CookieJar;
+use std::net::SocketAddr;
+
+pub(super) async fn system_snapshot(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let state_clone = state.clone();
+    match tokio::task::spawn_blocking(move || monitor::collect_snapshot(&state_clone)).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn system_ws(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    ws.on_upgrade(move |socket| handle_telemetry_ws(socket, state))
+}
+
+pub(super) async fn handle_telemetry_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.telemetry_tx.subscribe();
+    state.telemetry_notify.notify_one();
+
+    // Send latest cached snapshot immediately (if any) so UI renders without waiting for next tick
+    let initial = state
+        .telemetry_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.latest.clone());
+    if let Some(snap) = initial {
+        if let Ok(text) = serde_json::to_string(snap.as_ref()) {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(snap) => {
+                        let Ok(text) = serde_json::to_string(snap.as_ref()) else {
+                            break;
+                        };
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn system_ports(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(serde_json::json!({ "ports": monitor::list_open_ports().await })).into_response()
+}
+
+pub(super) async fn system_kill_pid(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(pid): Path<u32>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || monitor::kill_process(&st, pid)).await {
+        Ok(Ok(msg)) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "PROCESS_KILL", &pid.to_string(), "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn list_services(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(systemd::list_services().await).into_response()
+}
+
+pub(super) async fn control_service(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path((unit, action_str)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let claims = match require_operator(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(action) = systemd::ServiceAction::parse(&action_str) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Aksi tidak valid");
+    };
+
+    match systemd::control_service(&unit, action).await {
+        Ok(msg) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                &format!("SERVICE_{}", action.as_str().to_uppercase()),
+                &unit,
+                "OK",
+                &msg,
+            );
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(err) => {
+            state.db.log_audit(
+                &claims.sub,
+                &addr.ip().to_string(),
+                &format!("SERVICE_{}", action.as_str().to_uppercase()),
+                &unit,
+                "FAILED",
+                &err,
+            );
+            err_resp(StatusCode::BAD_REQUEST, err)
+        }
+    }
+}
+
+pub(super) async fn service_logs(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(unit): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match systemd::get_service_logs(&unit, q.lines.unwrap_or(100)).await {
+        Ok(logs) => Json(serde_json::json!({ "unit": unit, "logs": logs })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn service_limits(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Path(unit): Path<String>,
+    Json(payload): Json<ServiceLimitsRequest>,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match systemd::set_resource_limits(&unit, payload.memory_max_mb, payload.cpu_quota_percent).await {
+        Ok(msg) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "SERVICE_LIMITS", &unit, "OK", &msg);
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.db.log_audit(&claims.sub, &addr.ip().to_string(), "SERVICE_LIMITS", &unit, "FAILED", &e);
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+    }
+}
+
+pub(super) async fn terminal_ws(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let claims = match require_admin(&jar, &state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    state.db.log_audit(
+        &claims.sub,
+        &addr.ip().to_string(),
+        "TERMINAL_OPEN",
+        "pty",
+        "OK",
+        "Membuka sesi Web Terminal",
+    );
+    ws.on_upgrade(terminal::handle_terminal_ws)
+}
+
+pub(super) async fn audit_logs(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<AuditQuery>,
+) -> impl IntoResponse {
+    if extract_claims(&jar, &state).is_none() {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match state.db.list_audit_logs(limit) {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}

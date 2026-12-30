@@ -1,0 +1,18 @@
+[Unit]
+Description=LEMBARA - Rust-Native Server Control Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/lembara
+ExecStart=/usr/local/bin/lembara --config /etc/lembara/lembara.toml --data-dir /var/lib/lembara serve
+Restart=always
+RestartSec=3
+MemoryMax=256M
+NoNewPrivileges=false
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

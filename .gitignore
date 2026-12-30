@@ -1,0 +1,13 @@
+/target
+/data
+/web/node_modules
+/web/dist
+*.db
+*.db-shm
+*.db-wal
+lembara.toml
+*.key
+*.crt
+*.pem
+.env
+.env.*
