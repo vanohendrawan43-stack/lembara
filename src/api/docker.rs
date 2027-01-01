@@ -104,8 +104,8 @@ pub(super) async fn docker_catalog(State(state): State<AppState>, jar: CookieJar
 }
 
 pub(super) async fn docker_stacks(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
-    if extract_claims(&jar, &state).is_none() {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
     }
     Json(serde_json::json!({ "stacks": docker::list_stacks(&state.config.data_dir) })).into_response()
 }

@@ -559,7 +559,17 @@ pub(super) async fn db_import_sql(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Gagal membuat folder tmp: {}", e));
     }
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("Stream multipart import SQL terputus: {}", e),
+                );
+            }
+        };
         let fname = field
             .file_name()
             .map(|s| s.to_string())
@@ -576,15 +586,24 @@ pub(super) async fn db_import_sql(
 
         let mut total: u64 = 0;
         let mut stream_err: Option<String> = None;
-        while let Ok(Some(chunk)) = field.chunk().await {
-            total += chunk.len() as u64;
-            if total > files::MAX_DOWNLOAD_BYTES {
-                stream_err = Some("File import SQL melebihi batas 100 MB".to_string());
-                break;
-            }
-            if let Err(e) = out_file.write_all(&chunk).await {
-                stream_err = Some(format!("Gagal menulis file sementara: {}", e));
-                break;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total += chunk.len() as u64;
+                    if total > files::MAX_DOWNLOAD_BYTES {
+                        stream_err = Some("File import SQL melebihi batas 100 MB".to_string());
+                        break;
+                    }
+                    if let Err(e) = out_file.write_all(&chunk).await {
+                        stream_err = Some(format!("Gagal menulis file sementara: {}", e));
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    stream_err = Some(format!("Transfer file SQL terputus: {}", e));
+                    break;
+                }
             }
         }
         let _ = out_file.flush().await;
@@ -734,21 +753,39 @@ pub(super) async fn pg_query(
 
 // --- Redis Explorer Endpoints ---
 
+fn extract_redis_password(headers: &axum::http::HeaderMap, query_pw: Option<&str>) -> Option<String> {
+    if let Some(h) = headers
+        .get("X-Redis-Password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(h.to_string());
+    }
+    query_pw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 pub(super) async fn redis_overview(
     State(state): State<AppState>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Query(q): Query<super::RedisConnQuery>,
 ) -> impl IntoResponse {
     if let Err(resp) = require_admin(&jar, &state) {
         return resp;
     }
     let port = q.port.unwrap_or(6379);
-    Json(crate::modules::pg_redis::redis_overview(port, q.password.as_deref()).await).into_response()
+    let pw = extract_redis_password(&headers, q.password.as_deref());
+    Json(crate::modules::pg_redis::redis_overview(port, pw.as_deref()).await).into_response()
 }
 
 pub(super) async fn redis_keys(
     State(state): State<AppState>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Query(q): Query<super::RedisKeysQuery>,
 ) -> impl IntoResponse {
     if let Err(resp) = require_admin(&jar, &state) {
@@ -758,7 +795,8 @@ pub(super) async fn redis_keys(
     let db = q.db.unwrap_or(0);
     let pat = q.pattern.unwrap_or_else(|| "*".to_string());
     let count = q.count.unwrap_or(100);
-    match crate::modules::pg_redis::redis_scan_keys(port, q.password.as_deref(), db, &pat, count).await {
+    let pw = extract_redis_password(&headers, q.password.as_deref());
+    match crate::modules::pg_redis::redis_scan_keys(port, pw.as_deref(), db, &pat, count).await {
         Ok(keys) => Json(serde_json::json!({ "keys": keys })).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
@@ -767,6 +805,7 @@ pub(super) async fn redis_keys(
 pub(super) async fn redis_get_key(
     State(state): State<AppState>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Query(q): Query<super::RedisKeyQuery>,
 ) -> impl IntoResponse {
     if let Err(resp) = require_admin(&jar, &state) {
@@ -774,7 +813,8 @@ pub(super) async fn redis_get_key(
     }
     let port = q.port.unwrap_or(6379);
     let db = q.db.unwrap_or(0);
-    match crate::modules::pg_redis::redis_get_key(port, q.password.as_deref(), db, &q.key).await {
+    let pw = extract_redis_password(&headers, q.password.as_deref());
+    match crate::modules::pg_redis::redis_get_key(port, pw.as_deref(), db, &q.key).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }

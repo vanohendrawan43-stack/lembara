@@ -239,7 +239,7 @@
         </div>
         <svg viewBox="0 0 {W} {H}" class="svg-chart" onmousemove={onSvgMove} onmouseleave={() => { hoverIdx = -1; }} role="img" aria-label="Grafik Load Average">
           <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#27272a" stroke-dasharray="3,3" />
-          <path d={loadPath} fill="none" stroke="#e4e4e7" stroke-width="1.8" />
+          <path d={loadPath} fill="none" stroke="var(--spark-mem)" stroke-width="1.8" />
         </svg>
       </div>
     </div>
@@ -250,25 +250,25 @@
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .section-title { font-size: 14.5px; font-weight: 600; }
   .muted { color: var(--muted); }
-  .range-group { display: inline-flex; background: #09090b; border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+  .range-group { display: inline-flex; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
   .rbtn {
     border: none; background: transparent; color: var(--muted); padding: 4px 8px;
     border-radius: 4px; font-size: 12px; cursor: pointer; font-weight: 500;
   }
   .rbtn:hover { color: var(--text); }
-  .rbtn.active { background: #1e1e24; color: #fafafa; }
+  .rbtn.active { background: #1e1e24; color: var(--code-text); }
 
   .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 8px; margin-bottom: 10px; }
-  .kpi { background: #09090b; border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
-  .kpi strong { font-size: 12.5px; color: #fafafa; }
+  .kpi { background: var(--code-bg); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+  .kpi strong { font-size: 12.5px; color: var(--code-text); }
 
   .hover-bar {
     display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; padding: 6px 10px;
-    margin-bottom: 10px; border-radius: 6px; background: #18181b; border: 1px solid var(--border-strong);
+    margin-bottom: 10px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border-strong);
   }
 
   .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
-  .chart-box { background: #09090b; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .chart-box { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
   .chart-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
   .legend { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; }
   .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 3px; }

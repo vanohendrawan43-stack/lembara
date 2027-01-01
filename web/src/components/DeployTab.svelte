@@ -272,7 +272,7 @@
   .runs-list { overflow: auto; display: flex; flex-direction: column; gap: 12px; }
   .run-item { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
   .log-box {
-    background: #070a10; border: 1px solid var(--border); border-radius: 6px;
-    padding: 10px; font-size: 11px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: #cbd5e1;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px; font-size: 11px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: var(--code-text);
   }
 </style>

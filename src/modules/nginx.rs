@@ -126,6 +126,71 @@ pub fn is_valid_email(email: &str) -> bool {
         && is_valid_domain(dom)
 }
 
+pub fn detect_nginx_log_dir() -> &'static str {
+    if Path::new("/www/server/nginx/sbin/nginx").exists() && Path::new("/www/wwwlogs").is_dir() {
+        "/www/wwwlogs"
+    } else if Path::new("/var/log/nginx").is_dir() {
+        "/var/log/nginx"
+    } else if Path::new("/www/wwwlogs").is_dir() {
+        "/www/wwwlogs"
+    } else {
+        "/var/log/nginx"
+    }
+}
+
+fn find_best_server_name_insert_pos(cleaned: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut first_valid: Option<usize> = None;
+    let mut ssl_block_pos: Option<usize> = None;
+
+    let mut in_server = false;
+    let mut brace_depth: i32 = 0;
+    let mut cur_block_has_ssl = false;
+    let mut cur_block_sn_pos: Option<usize> = None;
+
+    for raw_line in cleaned.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        let line_end = offset + raw_line.len();
+
+        if !trimmed.starts_with('#') {
+            if !in_server && (trimmed.starts_with("server ") || trimmed.starts_with("server{")) {
+                in_server = true;
+                brace_depth = 0;
+                cur_block_has_ssl = false;
+                cur_block_sn_pos = None;
+            }
+            if in_server {
+                let opens = trimmed.chars().filter(|&c| c == '{').count() as i32;
+                let closes = trimmed.chars().filter(|&c| c == '}').count() as i32;
+                brace_depth += opens - closes;
+
+                if trimmed.starts_with("ssl_certificate ")
+                    || (trimmed.starts_with("listen ") && trimmed.contains("443"))
+                {
+                    cur_block_has_ssl = true;
+                }
+                if trimmed.starts_with("server_name ") && cur_block_sn_pos.is_none() {
+                    cur_block_sn_pos = Some(line_end);
+                    if first_valid.is_none() {
+                        first_valid = Some(line_end);
+                    }
+                }
+                if brace_depth <= 0 && closes > 0 {
+                    if cur_block_has_ssl && cur_block_sn_pos.is_some() {
+                        ssl_block_pos = cur_block_sn_pos;
+                    }
+                    in_server = false;
+                }
+            } else if trimmed.starts_with("server_name ") && first_valid.is_none() {
+                first_valid = Some(line_end);
+            }
+        }
+        offset = line_end;
+    }
+
+    ssl_block_pos.or(first_valid)
+}
+
 pub fn detect_nginx_bin() -> Option<String> {
     let candidates = [
         "/www/server/nginx/sbin/nginx",
@@ -1151,8 +1216,10 @@ pub fn generate_site_config(req: &CreateSiteRequest) -> Result<String, String> {
     } else {
         ""
     };
+    let log_dir = detect_nginx_log_dir();
     let log_block = format!(
-        "    access_log /var/log/nginx/{d}.access.log;\n    error_log /var/log/nginx/{d}.error.log;\n",
+        "    access_log {dir}/{d}.access.log;\n    error_log {dir}/{d}.error.log;\n",
+        dir = log_dir,
         d = domain
     );
 
@@ -1569,6 +1636,9 @@ pub fn apply_site_settings_to_conf(
         if trimmed.is_empty() {
             None
         } else if trimmed.starts_with("http://lembara_") || trimmed.starts_with("lembara_") {
+            if !is_safe_nginx_token(trimmed) {
+                return Err("upstream lembara_ tidak valid".to_string());
+            }
             Some(if trimmed.starts_with("http://") {
                 trimmed.to_string()
             } else {
@@ -1699,16 +1769,13 @@ pub fn apply_site_settings_to_conf(
     managed.push_str(end_marker);
     managed.push('\n');
 
-    // Inject right after `server_name ...;` inside the first server block (preserves all SSL lines!)
-    if let Some(pos) = cleaned.find("server_name ") {
-        if let Some(semi_rel) = cleaned[pos..].find('\n') {
-            let insert_at = pos + semi_rel + 1;
-            let mut out = String::with_capacity(cleaned.len() + managed.len());
-            out.push_str(&cleaned[..insert_at]);
-            out.push_str(&managed);
-            out.push_str(&cleaned[insert_at..]);
-            return Ok(out);
-        }
+    // Inject right after non-comment `server_name ...;` prioritizing the HTTPS/SSL server block (BUG-03)
+    if let Some(insert_at) = find_best_server_name_insert_pos(&cleaned) {
+        let mut out = String::with_capacity(cleaned.len() + managed.len());
+        out.push_str(&cleaned[..insert_at]);
+        out.push_str(&managed);
+        out.push_str(&cleaned[insert_at..]);
+        return Ok(out);
     }
     if let Some(pos) = cleaned.rfind('}') {
         let mut out = String::with_capacity(cleaned.len() + managed.len());
@@ -2089,5 +2156,52 @@ mod tests {
         assert!(updated.contains("proxy_pass http://127.0.0.1:4500;"));
         assert!(updated.contains("proxy_read_timeout 300s;"));
         assert!(updated.contains("ssl_certificate /etc/letsencrypt/live/node.example.com/fullchain.pem;"));
+    }
+
+    #[test]
+    fn test_apply_settings_certbot_multiblock_and_comment_server_name() {
+        let conf = "\
+# server_name commented.example.com;
+server {
+    listen 80;
+    server_name app.example.com;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    ssl_certificate /etc/letsencrypt/live/app.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+    }
+}
+";
+        let req = UpdateSiteSettingsRequest {
+            site_type: Some("proxy".to_string()),
+            upstream: None,
+            root_path: None,
+            php_version: None,
+            rewrite_preset: "none".to_string(),
+            force_https: false,
+            gzip_enabled: true,
+            anti_hotlink: false,
+            hotlink_domains: vec![],
+            basic_auth_enabled: false,
+            basic_auth_user: String::new(),
+            basic_auth_password: String::new(),
+            redirects: vec![],
+            client_max_body_mb: 100,
+            proxy_read_timeout_secs: 90,
+            websocket: true,
+            security_headers: true,
+        };
+        let out = apply_site_settings_to_conf(conf, &req, None).expect("apply settings");
+        let managed_pos = out.find("# BEGIN LEMBARA_MANAGED").unwrap();
+        let ssl_listen_pos = out.find("listen 443 ssl;").unwrap();
+        assert!(
+            managed_pos > ssl_listen_pos,
+            "managed block must be placed inside HTTPS 443 server block, not comment or HTTP 80 block"
+        );
     }
 }

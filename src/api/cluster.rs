@@ -438,7 +438,11 @@ pub(super) async fn panel_export(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let mut alerts = notify::load_config(&state.db);
+    let mut alerts = notify::load_config_vault(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+    );
     let mut deploy_projects = deploy::list_projects(&state.db).unwrap_or_default();
     let mut cluster_nodes = nodes::list_nodes(
         &state.db,
@@ -507,10 +511,14 @@ pub(super) async fn panel_import(
     let mut imported = 0usize;
     if let Some(mut alert_cfg) = payload.alerts {
         if alert_cfg.bearer_token.trim().is_empty() {
-            let existing_alert = notify::load_config(&state.db);
+            let existing_alert = notify::load_config_vault(
+                &state.db,
+                state.config.effective_vault_key(),
+                &state.config.jwt_secret,
+            );
             alert_cfg.bearer_token = existing_alert.bearer_token;
         }
-        if notify::save_config(&state.db, &alert_cfg).is_ok() {
+        if notify::save_config_vault(&state.db, state.config.effective_vault_key(), &alert_cfg).is_ok() {
             imported += 1;
         }
     }
@@ -563,7 +571,11 @@ pub(super) async fn alerts_get_config(State(state): State<AppState>, jar: Cookie
     let Some(claims) = extract_claims(&jar, &state) else {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     };
-    let mut cfg = notify::load_config(&state.db);
+    let mut cfg = notify::load_config_vault(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+    );
     if claims.role != "admin" {
         cfg.bearer_token = String::new();
         cfg.webhook_url = String::new();
@@ -581,7 +593,7 @@ pub(super) async fn alerts_save_config(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match notify::save_config(&state.db, &payload) {
+    match notify::save_config_vault(&state.db, state.config.effective_vault_key(), &payload) {
         Ok(()) => {
             state.db.log_audit(&claims.sub, &addr.ip().to_string(), "ALERT_CONFIG_SAVE", &payload.provider, "OK", "Konfigurasi alert disimpan");
             Json(serde_json::json!({ "ok": true })).into_response()
@@ -599,7 +611,11 @@ pub(super) async fn alerts_test(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let cfg = notify::load_config(&state.db);
+    let cfg = notify::load_config_vault(
+        &state.db,
+        state.config.effective_vault_key(),
+        &state.config.jwt_secret,
+    );
     let host = sysinfo::System::host_name().unwrap_or_else(|| "server".to_string());
     let msg = format!(
         "[LEMBARA] Test alert dari {} berhasil pada {}.",

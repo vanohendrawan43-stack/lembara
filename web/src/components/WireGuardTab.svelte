@@ -242,7 +242,7 @@
   .field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); }
   .muted { color: var(--muted); }
   .conf-box {
-    background: #09090b; border: 1px solid var(--border-strong); border-radius: 7px;
+    background: var(--code-bg); border: 1px solid var(--border-strong); border-radius: 7px;
     padding: 12px; font-size: 12px; overflow: auto; white-space: pre-wrap; color: #34d399;
   }
   .alert-danger {

@@ -7,33 +7,62 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.0.1)"
         required: true
-        default: "v2.0.0"
+        default: "v2.0.1"
 
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
-  build-ui:
-    name: Build Embedded Svelte 5 UI
+  verify-linux:
+    name: Verify Tag & Run Linux Cargo Tests
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Verify release tag matches Cargo.toml version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            REL_TAG="${{ github.event.inputs.tag }}"
+          else
+            REL_TAG="${GITHUB_REF_NAME}"
+          fi
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          EXPECTED="v${CARGO_VER}"
+          echo "Release tag: ${REL_TAG}, Cargo.toml: ${EXPECTED}"
+          if [ "${REL_TAG}" != "${EXPECTED}" ]; then
+            echo "::error::Release tag '${REL_TAG}' does not match Cargo.toml version '${EXPECTED}'"
+            exit 1
+          fi
+
+      - name: Setup Node.js 20 & build UI for rust-embed
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install dependencies & build UI
+      - name: Install UI deps & build
         working-directory: web
         run: |
           npm ci
           npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-test
+
+      - name: Run full Rust test suite on Linux
+        run: cargo test --locked
 
       - name: Upload web/dist artifact
         uses: actions/upload-artifact@v4
@@ -44,7 +73,7 @@ jobs:
 
   build-binary:
     name: Build Rust Binary (${{ matrix.asset }})
-    needs: build-ui
+    needs: verify-linux
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -87,7 +116,7 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/lembara" "${{ matrix.asset }}"
           chmod +x "${{ matrix.asset }}"
 

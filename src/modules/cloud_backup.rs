@@ -17,6 +17,8 @@ pub struct CloudS3Config {
     pub access_key: String,
     #[serde(default)]
     pub secret_key_enc: String,
+    #[serde(default)]
+    pub allow_local_endpoint: bool,
 }
 
 impl Default for CloudS3Config {
@@ -29,6 +31,7 @@ impl Default for CloudS3Config {
             prefix: "lembara-backups/".to_string(),
             access_key: String::new(),
             secret_key_enc: String::new(),
+            allow_local_endpoint: false,
         }
     }
 }
@@ -42,6 +45,7 @@ pub struct CloudS3ConfigView {
     pub prefix: String,
     pub access_key: String,
     pub has_secret_key: bool,
+    pub allow_local_endpoint: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +59,8 @@ pub struct SaveCloudS3Request {
     pub access_key: String,
     #[serde(default)]
     pub secret_key: String,
+    #[serde(default)]
+    pub allow_local_endpoint: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +76,35 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push_str(&format!("{:02x}", b));
     }
     out
+}
+
+/// AWS SigV4 RFC 3986 URI percent-encoding (BUG-04).
+pub fn uri_encode_rfc3986(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved || (!encode_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn parse_s3_next_continuation_token(xml: &str) -> Option<String> {
+    let is_trunc = xml
+        .find("<IsTruncated>")
+        .and_then(|s| xml[s + 13..].find("</IsTruncated>").map(|e| xml[s + 13..s + 13 + e].trim()))
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !is_trunc {
+        return None;
+    }
+    let start = xml.find("<NextContinuationToken>")?;
+    let after = &xml[start + 23..];
+    let end = after.find("</NextContinuationToken>")?;
+    let tok = unescape_xml(after[..end].trim());
+    if tok.is_empty() { None } else { Some(tok) }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -133,6 +168,23 @@ pub fn load_config(db: &Database) -> CloudS3Config {
         .unwrap_or_default()
 }
 
+pub fn validate_s3_endpoint(url_str: &str, allow_local: bool) -> Result<reqwest::Url, String> {
+    if allow_local {
+        let parsed = reqwest::Url::parse(url_str.trim())
+            .map_err(|e| format!("Endpoint S3 tidak valid: {}", e))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("Endpoint S3 harus diawali http:// atau https://".to_string());
+        }
+        if parsed.host_str().is_none() {
+            return Err("Endpoint S3 tidak memiliki hostname".to_string());
+        }
+        Ok(parsed)
+    } else {
+        let (parsed, _, _) = crate::modules::files::validate_remote_url_host(url_str)?;
+        Ok(parsed)
+    }
+}
+
 pub fn load_config_view(db: &Database) -> CloudS3ConfigView {
     let c = load_config(db);
     CloudS3ConfigView {
@@ -143,6 +195,7 @@ pub fn load_config_view(db: &Database) -> CloudS3ConfigView {
         prefix: c.prefix,
         access_key: c.access_key,
         has_secret_key: !c.secret_key_enc.is_empty(),
+        allow_local_endpoint: c.allow_local_endpoint,
     }
 }
 
@@ -153,7 +206,7 @@ pub fn save_config(
 ) -> Result<CloudS3ConfigView, String> {
     let endpoint = req.endpoint.trim().trim_end_matches('/').to_string();
     if req.enabled {
-        let _ = crate::modules::files::validate_remote_url_host(&endpoint)?;
+        let _ = validate_s3_endpoint(&endpoint, req.allow_local_endpoint)?;
         if req.bucket.trim().is_empty() || req.access_key.trim().is_empty() {
             return Err("Endpoint, Bucket, dan Access Key wajib diisi saat Cloud Backup aktif".to_string());
         }
@@ -185,6 +238,7 @@ pub fn save_config(
         prefix,
         access_key: req.access_key.trim().to_string(),
         secret_key_enc,
+        allow_local_endpoint: req.allow_local_endpoint,
     };
 
     let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
@@ -255,7 +309,7 @@ pub async fn test_connection(
         return Err("Konfigurasi S3/R2/MinIO belum lengkap".to_string());
     }
     let secret = decrypt_s3_secret(&cfg, primary_key, fallback_key)?;
-    let (parsed, _, _) = crate::modules::files::validate_remote_url_host(&cfg.endpoint)?;
+    let parsed = validate_s3_endpoint(&cfg.endpoint, cfg.allow_local_endpoint)?;
     let host = s3_host_header(&parsed)?;
     let canonical_uri = format!("/{}", cfg.bucket.trim_matches('/'));
     let canonical_query = "list-type=2&max-keys=1";
@@ -277,6 +331,7 @@ pub async fn test_connection(
     let full_url = format!("{}{}?{}", cfg.endpoint.trim_end_matches('/'), canonical_uri, canonical_query);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -309,51 +364,79 @@ pub async fn list_remote_objects(
         return Ok(vec![]);
     }
     let secret = decrypt_s3_secret(&cfg, primary_key, fallback_key)?;
-    let (parsed, _, _) = crate::modules::files::validate_remote_url_host(&cfg.endpoint)?;
+    let parsed = validate_s3_endpoint(&cfg.endpoint, cfg.allow_local_endpoint)?;
     let host = s3_host_header(&parsed)?;
-    let canonical_uri = format!("/{}", cfg.bucket.trim_matches('/'));
-    let canonical_query = "list-type=2&max-keys=50";
-    let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let empty_hash = sha256_hex(b"");
-
-    let (date_hdr, hash_hdr, auth_hdr) = build_sigv4_headers(
-        "GET",
-        &host,
-        &canonical_uri,
-        canonical_query,
-        &cfg.region,
-        &cfg.access_key,
-        &secret,
-        &empty_hash,
-        &amz_date,
-    );
-
-    let full_url = format!("{}{}?{}", cfg.endpoint.trim_end_matches('/'), canonical_uri, canonical_query);
+    let canonical_uri = format!("/{}", uri_encode_rfc3986(cfg.bucket.trim_matches('/'), false));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
-    let resp = client
-        .get(&full_url)
-        .header("x-amz-date", date_hdr)
-        .header("x-amz-content-sha256", hash_hdr)
-        .header("Authorization", auth_hdr)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal list objek S3: {}", e))?;
+    let mut all_objs: Vec<CloudObject> = Vec::new();
+    let mut continuation_token: Option<String> = None;
 
-    if !resp.status().is_success() {
-        return Err(format!("S3 list gagal (HTTP {})", resp.status().as_u16()));
+    for _page in 0..20 {
+        // Canonical query parameters MUST be sorted alphabetically by key per AWS SigV4
+        let mut params: Vec<(&str, String)> = vec![
+            ("list-type", "2".to_string()),
+            ("max-keys", "100".to_string()),
+        ];
+        if let Some(ref tok) = continuation_token {
+            params.push(("continuation-token", uri_encode_rfc3986(tok, true)));
+        }
+        if !cfg.prefix.is_empty() {
+            params.push(("prefix", uri_encode_rfc3986(&cfg.prefix, true)));
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_query = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let empty_hash = sha256_hex(b"");
+
+        let (date_hdr, hash_hdr, auth_hdr) = build_sigv4_headers(
+            "GET",
+            &host,
+            &canonical_uri,
+            &canonical_query,
+            &cfg.region,
+            &cfg.access_key,
+            &secret,
+            &empty_hash,
+            &amz_date,
+        );
+
+        let full_url = format!("{}{}?{}", cfg.endpoint.trim_end_matches('/'), canonical_uri, canonical_query);
+        let resp = client
+            .get(&full_url)
+            .header("x-amz-date", date_hdr)
+            .header("x-amz-content-sha256", hash_hdr)
+            .header("Authorization", auth_hdr)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal list objek S3: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("S3 list gagal (HTTP {})", resp.status().as_u16()));
+        }
+        let xml = resp.text().await.unwrap_or_default();
+        all_objs.extend(parse_s3_list_xml(&xml));
+        continuation_token = parse_s3_next_continuation_token(&xml);
+        if continuation_token.is_none() {
+            break;
+        }
     }
-    let xml = resp.text().await.unwrap_or_default();
-    let mut objs = parse_s3_list_xml(&xml);
+
     if !cfg.prefix.is_empty() {
-        objs.retain(|o| o.key.starts_with(&cfg.prefix));
+        all_objs.retain(|o| o.key.starts_with(&cfg.prefix));
     }
-    objs.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-    Ok(objs)
+    all_objs.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    Ok(all_objs)
 }
 
 pub fn resolve_local_backup_path(data_dir: &Path, source: &str, filename: &str) -> Result<PathBuf, String> {
@@ -385,11 +468,15 @@ pub async fn upload_file_to_s3(
         return Err("Cloud Backup S3/R2 belum diaktifkan atau belum dikonfigurasi".to_string());
     }
     let secret = decrypt_s3_secret(&cfg, primary_key, fallback_key)?;
-    let (parsed, _, _) = crate::modules::files::validate_remote_url_host(&cfg.endpoint)?;
+    let parsed = validate_s3_endpoint(&cfg.endpoint, cfg.allow_local_endpoint)?;
     let host = s3_host_header(&parsed)?;
 
     let object_key = format!("{}{}", cfg.prefix, remote_name.trim_start_matches('/'));
-    let canonical_uri = format!("/{}/{}", cfg.bucket.trim_matches('/'), object_key);
+    let canonical_uri = format!(
+        "/{}/{}",
+        uri_encode_rfc3986(cfg.bucket.trim_matches('/'), false),
+        uri_encode_rfc3986(&object_key, false)
+    );
     let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     // UNSIGNED-PAYLOAD enables true streaming upload via tokio::fs::File without buffering in RAM
     let payload_hash = "UNSIGNED-PAYLOAD";
@@ -418,6 +505,7 @@ pub async fn upload_file_to_s3(
     let full_url = format!("{}{}", cfg.endpoint.trim_end_matches('/'), canonical_uri);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -468,9 +556,13 @@ pub async fn delete_remote_object(
         ));
     }
     let secret = decrypt_s3_secret(&cfg, primary_key, fallback_key)?;
-    let (parsed, _, _) = crate::modules::files::validate_remote_url_host(&cfg.endpoint)?;
+    let parsed = validate_s3_endpoint(&cfg.endpoint, cfg.allow_local_endpoint)?;
     let host = s3_host_header(&parsed)?;
-    let canonical_uri = format!("/{}/{}", cfg.bucket.trim_matches('/'), key);
+    let canonical_uri = format!(
+        "/{}/{}",
+        uri_encode_rfc3986(cfg.bucket.trim_matches('/'), false),
+        uri_encode_rfc3986(key, false)
+    );
     let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let empty_hash = sha256_hex(b"");
 
@@ -489,6 +581,7 @@ pub async fn delete_remote_object(
     let full_url = format!("{}{}", cfg.endpoint.trim_end_matches('/'), canonical_uri);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -576,5 +669,19 @@ mod tests {
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0].key, "lembara-backups/db&prod_2026.sql.gz");
         assert_eq!(objs[0].size_bytes, 4096);
+    }
+
+    #[test]
+    fn test_rfc3986_uri_encoding_and_next_continuation_token() {
+        assert_eq!(
+            uri_encode_rfc3986("lembara backups/db+1&2.sql.gz", false),
+            "lembara%20backups/db%2B1%262.sql.gz"
+        );
+        assert_eq!(uri_encode_rfc3986("a/b+c", true), "a%2Fb%2Bc");
+
+        let xml_trunc = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;123</NextContinuationToken></ListBucketResult>";
+        assert_eq!(parse_s3_next_continuation_token(xml_trunc).as_deref(), Some("tok&123"));
+        let xml_done = "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>ignored</NextContinuationToken></ListBucketResult>";
+        assert!(parse_s3_next_continuation_token(xml_done).is_none());
     }
 }

@@ -405,11 +405,28 @@
     const onOpenTasks = () => {
       taskDrawerOpen = true;
     };
+    const onUnauthorized = () => {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      if (ws) {
+        try { ws.close(); } catch {}
+        ws = null;
+      }
+      wsConnected = false;
+      taskDrawerOpen = false;
+      termDrawerOpen = false;
+      cmdOpen = false;
+      user = null;
+      snap = null;
+      loginError = 'Sesi berakhir, silakan login kembali.';
+    };
     window.addEventListener('keydown', onGlobalKey);
     window.addEventListener('lembara:open-tasks', onOpenTasks);
+    window.addEventListener('lembara:unauthorized', onUnauthorized);
     return () => {
       window.removeEventListener('keydown', onGlobalKey);
       window.removeEventListener('lembara:open-tasks', onOpenTasks);
+      window.removeEventListener('lembara:unauthorized', onUnauthorized);
       clearTimeout(reconnectTimer);
       if (ws) try { ws.close(); } catch {}
     };
@@ -571,7 +588,7 @@
                   {formatBytes(snap.mem_used_bytes)} / {formatBytes(snap.mem_total_bytes)}
                 </div>
                 <svg class="spark" viewBox="0 0 240 42" preserveAspectRatio="none">
-                  <polyline fill="none" stroke="#e4e4e7" stroke-width="1.8" points={sparklinePoints(memHistory)} />
+                  <polyline fill="none" stroke="var(--spark-mem)" stroke-width="1.8" points={sparklinePoints(memHistory)} />
                 </svg>
               </div>
 
@@ -1000,7 +1017,7 @@
   .layout { display: flex; min-height: 100vh; }
   .sidebar {
     width: 236px; flex-shrink: 0;
-    background: #0c0c0f;
+    background: var(--code-bg);
     border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
     position: sticky; top: 0; height: 100vh;
@@ -1022,13 +1039,13 @@
   .nav-item {
     display: flex; align-items: center; gap: 9px; width: 100%;
     padding: 7px 10px; border-radius: 7px; border: 1px solid transparent;
-    background: transparent; color: #a1a1aa; cursor: pointer;
+    background: transparent; color: var(--muted); cursor: pointer;
     font-size: 13px; font-weight: 500; text-align: left;
     transition: background 0.1s ease, color 0.1s ease;
   }
   .nav-item:hover { background: #16161b; color: var(--text); }
   .nav-item.active {
-    background: #1c1c22; color: #fafafa; border-color: #2b2b34;
+    background: var(--surface-2); color: var(--code-text); border-color: #2b2b34;
   }
   .nav-icon { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.82; }
   .nav-item.active .nav-icon { opacity: 1; color: #10b981; }
@@ -1065,7 +1082,7 @@
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .muted { color: var(--muted); }
 
-  .bar-bg { height: 6px; border-radius: 99px; background: #1c1c22; overflow: hidden; margin-top: 6px; }
+  .bar-bg { height: 6px; border-radius: 99px; background: var(--surface-2); overflow: hidden; margin-top: 6px; }
   .bar-fill { height: 100%; background: #fafafa; border-radius: 99px; transition: width 0.3s ease; }
   .bar-fill.danger { background: var(--danger); }
 
@@ -1094,8 +1111,8 @@
   }
   .cmd-item:hover { background: var(--surface-2); border-color: var(--border-strong); }
   .log-box {
-    background: #09090b; border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px; font-size: 12px; overflow: auto; max-height: 62vh; white-space: pre-wrap; color: #d4d4d8;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-size: 12px; overflow: auto; max-height: 62vh; white-space: pre-wrap; color: var(--code-text);
   }
 
   .drawer-backdrop { display: none; }

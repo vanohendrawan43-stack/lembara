@@ -289,7 +289,12 @@ async fn ip_allowlist_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if !state.config.is_ip_allowed(addr.ip()) {
+    let xff = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok());
+    let client_ip = state.config.effective_client_ip(addr.ip(), xff);
+    if !state.config.is_ip_allowed(client_ip) {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(axum::body::Body::from("Forbidden"))

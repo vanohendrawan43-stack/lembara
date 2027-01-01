@@ -26,6 +26,9 @@ export async function apiFetch(path, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/me')) {
+      window.dispatchEvent(new CustomEvent('lembara:unauthorized'));
+    }
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   return data;

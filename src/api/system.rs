@@ -9,7 +9,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, State,
     },
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -27,13 +27,38 @@ pub(super) async fn system_snapshot(State(state): State<AppState>, jar: CookieJa
     }
 }
 
+fn is_valid_ws_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(origin_raw) else {
+        return false;
+    };
+    let Some(origin_host) = parsed.host_str() else {
+        return false;
+    };
+    let origin_authority = match parsed.port() {
+        Some(p) => format!("{}:{}", origin_host, p),
+        None => origin_host.to_string(),
+    };
+    origin_authority.eq_ignore_ascii_case(host_raw.trim())
+        || origin_host.eq_ignore_ascii_case(host_raw.trim().split(':').next().unwrap_or(""))
+}
+
 pub(super) async fn system_ws(
     State(state): State<AppState>,
+    headers: HeaderMap,
     jar: CookieJar,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     if extract_claims(&jar, &state).is_none() {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if !is_valid_ws_origin(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "WebSocket Origin tidak cocok dengan Host");
     }
     ws.on_upgrade(move |socket| handle_telemetry_ws(socket, state))
 }
@@ -197,10 +222,16 @@ pub(super) async fn service_limits(
 }
 
 pub(super) async fn list_managed_apps(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
-    if extract_claims(&jar, &state).is_none() {
+    let Some(claims) = extract_claims(&jar, &state) else {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    };
+    let mut apps = systemd::list_managed_apps().await;
+    if claims.role != "admin" {
+        for app in &mut apps {
+            app.env_vars.clear();
+        }
     }
-    Json(serde_json::json!({ "apps": systemd::list_managed_apps().await })).into_response()
+    Json(serde_json::json!({ "apps": apps })).into_response()
 }
 
 pub(super) async fn create_managed_app(
@@ -251,6 +282,7 @@ pub(super) async fn delete_managed_app(
 pub(super) async fn terminal_ws(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     jar: CookieJar,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
@@ -258,6 +290,9 @@ pub(super) async fn terminal_ws(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    if !is_valid_ws_origin(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "WebSocket Origin tidak cocok dengan Host");
+    }
     state.db.log_audit(
         &claims.sub,
         &addr.ip().to_string(),

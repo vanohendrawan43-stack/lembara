@@ -4,6 +4,7 @@ use flate2::{write::GzEncoder, Compression};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 fn backup_dir(data_dir: &Path) -> PathBuf {
@@ -55,28 +56,66 @@ pub async fn backup_database(data_dir: &Path, db_name: &str) -> Result<BackupFil
         "--triggers".to_string(),
         db_name.to_string(),
     ]);
-    let out = Command::new(&dump_bin)
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| format!("Gagal menjalankan mysqldump: {}", e))?;
-
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-
     let ts = Utc::now().format("%Y%m%d_%H%M%S");
     let filename = format!("{}_{}.sql.gz", db_name, ts);
     let full_path = dir.join(&filename);
+    let temp_path = dir.join(format!(".{}.tmp", filename));
 
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&out.stdout).map_err(|e| e.to_string())?;
-    let compressed = encoder.finish().map_err(|e| e.to_string())?;
-    fs::write(&full_path, &compressed).map_err(|e| e.to_string())?;
+    let mut child = Command::new(&dump_bin)
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Gagal menjalankan mysqldump: {}", e))?;
 
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Gagal membuka stdout mysqldump".to_string())?;
+
+    let file = fs::File::create(&temp_path).map_err(|e| format!("Gagal membuat file backup: {}", e))?;
+    let mut encoder = GzEncoder::new(file, Compression::default());
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .await
+            .map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                format!("Gagal membaca stream mysqldump: {}", e)
+            })?;
+        if n == 0 {
+            break;
+        }
+        encoder.write_all(&buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            format!("Gagal mengompresi backup: {}", e)
+        })?;
+    }
+    encoder.finish().map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("Gagal menyelesaikan gzip backup: {}", e)
+    })?;
+
+    let out = child.wait_with_output().await.map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        e.to_string()
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&temp_path);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    fs::rename(&temp_path, &full_path).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("Gagal menyimpan file backup: {}", e)
+    })?;
+
+    let size_bytes = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
     Ok(BackupFile {
         name: filename,
-        size_bytes: compressed.len() as u64,
+        size_bytes,
         created: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     })
 }

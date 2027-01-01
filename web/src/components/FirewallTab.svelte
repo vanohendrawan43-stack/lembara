@@ -644,7 +644,7 @@
     padding: 6px 12px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
   }
   .vtab.active {
-    background: var(--bg-elev, #27272a); color: var(--text, #fafafa); border-color: var(--accent, #38bdf8);
+    background: var(--surface-2); color: var(--text); border-color: var(--accent, #38bdf8);
   }
   .check-row {
     display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer;
@@ -654,8 +654,8 @@
     background: rgba(255, 255, 255, 0.02);
   }
   .code-box {
-    margin: 0; padding: 10px 12px; background: #09090b; border: 1px solid var(--border);
-    border-radius: 6px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; color: #d4d4d8;
+    margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 6px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; color: var(--code-text);
   }
   .alert-danger {
     padding: 10px 12px; border-radius: 8px; font-size: 13px;

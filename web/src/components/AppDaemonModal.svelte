@@ -212,7 +212,7 @@
     padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
   }
   .rt-chip.active {
-    background: var(--bg-elev, #27272a); color: var(--text, #fafafa); border-color: var(--accent, #38bdf8);
+    background: var(--surface-2); color: var(--text); border-color: var(--accent, #38bdf8);
   }
   .alert-danger {
     padding: 9px 12px; border-radius: 7px; font-size: 12.5px;

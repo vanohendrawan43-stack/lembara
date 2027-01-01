@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { apiFetch, formatBytes } from '../lib/api.js';
   import CodeEditor from './CodeEditor.svelte';
 
@@ -111,19 +111,25 @@
   function redisQueryParams(extra = {}) {
     const p = new URLSearchParams();
     p.set('port', String(Number(redisPort) || 6379));
-    if (redisPass.trim()) p.set('password', redisPass.trim());
     for (const [k, v] of Object.entries(extra)) p.set(k, String(v));
     return p.toString();
+  }
+
+  function redisFetchOpts() {
+    const headers = {};
+    if (redisPass.trim()) headers['X-Redis-Password'] = redisPass.trim();
+    return { headers };
   }
 
   async function loadRedis() {
     errMsg = '';
     selectedKey = null;
     try {
-      redisOv = await apiFetch(`/databases/redis/overview?${redisQueryParams()}`);
+      redisOv = await apiFetch(`/databases/redis/overview?${redisQueryParams()}`, redisFetchOpts());
       if (redisOv.connected) {
         const res = await apiFetch(
-          `/databases/redis/keys?${redisQueryParams({ db: redisDb, pattern: redisPattern || '*', count: 100 })}`
+          `/databases/redis/keys?${redisQueryParams({ db: redisDb, pattern: redisPattern || '*', count: 100 })}`,
+          redisFetchOpts()
         );
         redisKeys = res.keys || [];
       } else {
@@ -138,7 +144,8 @@
     errMsg = '';
     try {
       selectedKey = await apiFetch(
-        `/databases/redis/key?${redisQueryParams({ db: redisDb, key })}`
+        `/databases/redis/key?${redisQueryParams({ db: redisDb, key })}`,
+        redisFetchOpts()
       );
     } catch (e) {
       errMsg = e.message;
@@ -189,13 +196,11 @@
   }
 
   $effect(() => {
-    if (mode === 'pg') loadPg();
-    else if (mode === 'redis') loadRedis();
-  });
-
-  onMount(() => {
-    if (mode === 'pg') loadPg();
-    else loadRedis();
+    const activeMode = mode;
+    untrack(() => {
+      if (activeMode === 'pg') loadPg();
+      else if (activeMode === 'redis') loadRedis();
+    });
   });
 </script>
 
@@ -450,8 +455,8 @@
     background: none; border: none; color: var(--accent, #38bdf8); cursor: pointer; padding: 0; text-align: left;
   }
   .val-box {
-    margin: 0; padding: 10px 12px; background: #09090b; border: 1px solid var(--border);
-    border-radius: 6px; font-size: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #e4e4e7;
+    margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 6px; font-size: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--code-text);
   }
   .alert-danger {
     padding: 10px 12px; border-radius: 8px; font-size: 13px;

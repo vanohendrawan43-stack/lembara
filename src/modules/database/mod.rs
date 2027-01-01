@@ -531,7 +531,8 @@ pub async fn change_root_password(new_password: &str) -> Result<String, String> 
     run_mysql_stdin(&mysql_bin, None, &sql).await?;
 
     let sock = detect_mysql_socket().unwrap_or_else(|| "/run/mysqld/mysqld.sock".to_string());
-    let cnf = format!("[client]\nuser=root\npassword={}\nsocket={}\n", new_password, sock);
+    let escaped_pw = new_password.replace('\\', "\\\\").replace('"', "\\\"");
+    let cnf = format!("[client]\nuser=root\npassword=\"{}\"\nsocket={}\n", escaped_pw, sock);
     fs::write("/root/.my.cnf", cnf).map_err(|e| format!("Password diubah di MariaDB, tapi gagal tulis /root/.my.cnf: {}", e))?;
     #[cfg(unix)]
     {

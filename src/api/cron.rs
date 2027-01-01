@@ -13,11 +13,21 @@ use axum_extra::extract::cookie::CookieJar;
 use std::net::SocketAddr;
 
 pub(super) async fn cron_list(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
-    if extract_claims(&jar, &state).is_none() {
+    let Some(claims) = extract_claims(&jar, &state) else {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
+    };
     match cron::list_jobs(&state.db) {
-        Ok(jobs) => Json(serde_json::json!({ "jobs": jobs })).into_response(),
+        Ok(mut jobs) => {
+            if claims.role != "admin" {
+                for j in &mut jobs {
+                    if j.job_type == "shell" || j.job_type == "http_ping" {
+                        j.command = "[REDACTED]".to_string();
+                        j.preset_config = "{}".to_string();
+                    }
+                }
+            }
+            Json(serde_json::json!({ "jobs": jobs })).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

@@ -68,7 +68,7 @@ async fn run_psql(db: &str, sql: &str) -> Result<String, String> {
             "-",
             "postgres",
             "-c",
-            &format!("psql -d {} -A -F '\t' -v ON_ERROR_STOP=1", db),
+            &format!("psql -X -d {} -A -F '\t' -v ON_ERROR_STOP=1", db),
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -183,6 +183,21 @@ pub async fn pg_overview(data_dir: &Path) -> PgOverview {
     }
 }
 
+pub fn validate_pg_password(password: &str) -> Result<(), String> {
+    if password.len() < 8
+        || password.contains('\n')
+        || password.contains('\r')
+        || password.contains('\0')
+        || password.contains("$$")
+    {
+        return Err(
+            "Password PostgreSQL minimal 8 karakter, tanpa newline/null, dan tidak boleh mengandung '$$'"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn pg_create_database(req: PgCreateDbRequest) -> Result<String, String> {
     let db_name = req.name.trim();
     let owner = req.owner.trim();
@@ -192,9 +207,7 @@ pub async fn pg_create_database(req: PgCreateDbRequest) -> Result<String, String
     if !is_valid_db_ident(owner) {
         return Err(format!("Nama role/owner PostgreSQL tidak valid: '{}'", owner));
     }
-    if req.password.len() < 8 || req.password.contains('\n') || req.password.contains('\r') {
-        return Err("Password minimal 8 karakter tanpa newline".to_string());
-    }
+    validate_pg_password(&req.password)?;
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -204,14 +217,15 @@ pub async fn pg_create_database(req: PgCreateDbRequest) -> Result<String, String
     #[cfg(target_os = "linux")]
     {
         let escaped_pw = req.password.replace('\'', "''");
+        let tag = format!("$lmb_{:08x}$", rand::random::<u32>());
         let sql = format!(
-            "DO $$ BEGIN \
+            "DO {tag} BEGIN \
                IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{owner}') THEN \
                  CREATE ROLE \"{owner}\" LOGIN PASSWORD '{escaped_pw}'; \
                ELSE \
                  ALTER ROLE \"{owner}\" WITH PASSWORD '{escaped_pw}'; \
                END IF; \
-             END $$;\n\
+             END {tag};\n\
              CREATE DATABASE \"{db_name}\" OWNER \"{owner}\";\n"
         );
         run_psql("postgres", &sql).await?;
@@ -305,6 +319,11 @@ pub async fn pg_backup_database(data_dir: &Path, name: &str) -> Result<PgBackupF
     }
 }
 
+pub fn is_psql_row_count_footer(line: &str) -> bool {
+    let l = line.trim();
+    l.starts_with('(') && (l.ends_with(" row)") || l.ends_with(" rows)"))
+}
+
 pub async fn pg_run_query(req: PgQueryRequest) -> Result<PgQueryResult, String> {
     let db_name = req.database.trim();
     if !is_valid_db_ident(db_name) {
@@ -331,7 +350,7 @@ pub async fn pg_run_query(req: PgQueryRequest) -> Result<PgQueryResult, String> 
             .unwrap_or_default();
         let mut rows = Vec::new();
         for l in lines {
-            if l.starts_with('(') && l.ends_with(" row)") || l.ends_with(" rows)") {
+            if is_psql_row_count_footer(l) {
                 continue;
             }
             if !l.is_empty() {
@@ -456,14 +475,35 @@ pub fn parse_resp_value(buf: &[u8]) -> Result<(RespValue, usize), String> {
     }
 }
 
+const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
+const MAX_RESP_DEPTH: usize = 16;
+
 async fn read_resp_from_stream<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<RespValue, String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+    read_resp_with_depth(reader, 0).await
+}
+
+async fn read_resp_with_depth<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+    depth: usize,
+) -> Result<RespValue, String> {
+    if depth > MAX_RESP_DEPTH {
+        return Err("Kedalaman array RESP melebihi batas aman".to_string());
+    }
+    let mut raw_line = Vec::new();
+    let n = reader
+        .take((MAX_RESP_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut raw_line)
+        .await
+        .map_err(|e| e.to_string())?;
     if n == 0 {
         return Err("Koneksi Redis terputus".to_string());
     }
+    if raw_line.len() > MAX_RESP_LINE_BYTES {
+        return Err("Baris header RESP melebihi batas 64 KB".to_string());
+    }
+    let line = String::from_utf8_lossy(&raw_line);
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
     if trimmed.is_empty() {
         return Err("Respons Redis kosong".to_string());
@@ -499,7 +539,7 @@ async fn read_resp_from_stream<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             }
             let mut items = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let item = Box::pin(read_resp_from_stream(reader)).await?;
+                let item = Box::pin(read_resp_with_depth(reader, depth + 1)).await?;
                 items.push(item);
             }
             Ok(RespValue::Array(items))
@@ -560,13 +600,17 @@ impl RedisClient {
 }
 
 fn read_local_redis_requirepass() -> Option<String> {
-    let content = std::fs::read_to_string("/etc/redis/redis.conf").ok()?;
-    for line in content.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("requirepass ") {
-            let pw = rest.trim().trim_matches('"').trim_matches('\'');
-            if !pw.is_empty() {
-                return Some(pw.to_string());
+    for conf_path in ["/etc/redis/redis.conf", "/www/server/redis/redis.conf"] {
+        let Ok(content) = std::fs::read_to_string(conf_path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("requirepass ") {
+                let pw = rest.trim().trim_matches('"').trim_matches('\'');
+                if !pw.is_empty() {
+                    return Some(pw.to_string());
+                }
             }
         }
     }
@@ -664,26 +708,54 @@ pub async fn redis_scan_keys(
     let db_str = db_index.min(15).to_string();
     client.cmd(&["SELECT", &db_str]).await?;
     let pat = if pattern.trim().is_empty() { "*" } else { pattern.trim() };
-    let cnt = count.clamp(1, 100).to_string();
+    let max_results = count.clamp(1, 100);
 
-    let res = client.cmd(&["SCAN", "0", "MATCH", pat, "COUNT", &cnt]).await?;
-    let mut keys = Vec::new();
-    if let RespValue::Array(arr) = res {
-        if let Some(RespValue::Array(raw_keys)) = arr.get(1) {
-            for k in raw_keys.iter().take(100) {
-                let key_name = k.as_text();
-                let kt = client.cmd(&["TYPE", &key_name]).await.map(|v| v.as_text()).unwrap_or_else(|_| "unknown".to_string());
-                let ttl = match client.cmd(&["TTL", &key_name]).await {
-                    Ok(RespValue::Integer(t)) => t,
-                    _ => -1,
-                };
-                keys.push(RedisKeyItem {
-                    key: key_name,
-                    key_type: kt,
-                    ttl,
-                });
+    // Loop SCAN cursor until cursor == "0", max_results collected, or 50 iterations (BUG-05)
+    let mut cursor = "0".to_string();
+    let mut raw_key_names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for _iter in 0..50 {
+        let res = client
+            .cmd(&["SCAN", &cursor, "MATCH", pat, "COUNT", "200"])
+            .await?;
+        let RespValue::Array(arr) = res else {
+            break;
+        };
+        let next_cursor = arr.first().map(|v| v.as_text()).unwrap_or_else(|| "0".to_string());
+        if let Some(RespValue::Array(batch)) = arr.get(1) {
+            for k in batch {
+                let name = k.as_text();
+                if seen.insert(name.clone()) {
+                    raw_key_names.push(name);
+                    if raw_key_names.len() >= max_results {
+                        break;
+                    }
+                }
             }
         }
+        cursor = next_cursor;
+        if cursor == "0" || raw_key_names.len() >= max_results {
+            break;
+        }
+    }
+
+    let mut keys = Vec::with_capacity(raw_key_names.len());
+    for key_name in raw_key_names {
+        let kt = client
+            .cmd(&["TYPE", &key_name])
+            .await
+            .map(|v| v.as_text())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let ttl = match client.cmd(&["TTL", &key_name]).await {
+            Ok(RespValue::Integer(t)) => t,
+            _ => -1,
+        };
+        keys.push(RedisKeyItem {
+            key: key_name,
+            key_type: kt,
+            ttl,
+        });
     }
     keys.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(keys)
@@ -808,5 +880,21 @@ mod tests {
         assert!(is_protected_pg_db("template0"));
         assert!(is_protected_pg_db("template1"));
         assert!(!is_protected_pg_db("app_prod"));
+    }
+
+    #[test]
+    fn test_pg_password_dollar_quote_rejected() {
+        assert!(validate_pg_password("StrongPass123!").is_ok());
+        assert!(validate_pg_password("Pass$$2026").is_err());
+        assert!(validate_pg_password("x$$; DROP DATABASE prod; --").is_err());
+        assert!(validate_pg_password("short").is_err());
+    }
+
+    #[test]
+    fn test_psql_row_count_footer_precedence() {
+        assert!(is_psql_row_count_footer("(1 row)"));
+        assert!(is_psql_row_count_footer("(42 rows)"));
+        assert!(!is_psql_row_count_footer("user data ending with rows)"));
+        assert!(!is_psql_row_count_footer("regular_col\tvalue"));
     }
 }

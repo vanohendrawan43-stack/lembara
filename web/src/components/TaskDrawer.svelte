@@ -211,7 +211,7 @@
   .task-log {
     margin: 8px 0 0;
     padding: 8px 10px;
-    background: #09090b;
+    background: var(--code-bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     font-size: 11px;
@@ -219,6 +219,6 @@
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
-    color: #d4d4d8;
+    color: var(--code-text);
   }
 </style>

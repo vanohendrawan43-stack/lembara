@@ -1088,14 +1088,14 @@
     background: transparent; color: var(--muted); border: 1px solid transparent; cursor: pointer;
   }
   .stab:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
-  .stab.active { color: #fafafa; background: #1e1e24; border-color: var(--border-strong); }
+  .stab.active { color: var(--code-text); background: #1e1e24; border-color: var(--border-strong); }
 
   .toolbar { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; }
   .search-form { display: flex; gap: 6px; flex: 1; max-width: 360px; }
   .toolbar-right { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
   .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-  .sortable:hover { color: #fafafa; }
+  .sortable:hover { color: var(--code-text); }
   .sort-ind { margin-left: 4px; font-size: 10px; color: #10b981; }
   .cell-val { font-size: 12px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell-val.is-null { color: var(--muted); font-style: italic; }
@@ -1114,13 +1114,13 @@
   .ops-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: rgba(255, 255, 255, 0.015); }
   .ops-row { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: center; }
   .ddl-box {
-    background: #09090b; border: 1px solid var(--border-strong); border-radius: 7px;
-    padding: 10px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; color: #d4d4d8;
+    background: var(--code-bg); border: 1px solid var(--border-strong); border-radius: 7px;
+    padding: 10px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; color: var(--code-text);
   }
 
   .snippets { display: flex; gap: 6px; flex-wrap: wrap; }
   .sql-box {
-    width: 100%; background: #09090b; color: #e4e4e7; border: 1px solid var(--border-strong);
+    width: 100%; background: var(--code-bg); color: var(--code-text); border: 1px solid var(--border-strong);
     border-radius: 7px; padding: 10px; font-size: 12.5px; resize: vertical; outline: none;
   }
 

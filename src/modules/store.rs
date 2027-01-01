@@ -441,10 +441,33 @@ pub fn start_job(app_id: &str, uninstall: bool) -> Result<StoreJob, String> {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_STORE_JOB_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
 fn append_job_log(job_id: &str, chunk: &str) {
     if let Ok(mut map) = jobs_store().lock() {
         if let Some(entry) = map.get_mut(job_id) {
             entry.output.push_str(chunk);
+            if entry.output.len() > MAX_STORE_JOB_OUTPUT_BYTES {
+                let mut start = entry.output.len() - MAX_STORE_JOB_OUTPUT_BYTES;
+                while start < entry.output.len() && !entry.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                entry.output = format!("...[log awal dipotong]\n{}", &entry.output[start..]);
+            }
+        }
+        // Prune old finished jobs if map exceeds 20 entries
+        if map.len() > 20 {
+            let mut finished_keys: Vec<(String, String)> = map
+                .iter()
+                .filter(|(_, j)| j.status != "running")
+                .map(|(k, j)| (k.clone(), j.started_at.clone()))
+                .collect();
+            finished_keys.sort_by(|a, b| a.1.cmp(&b.1));
+            let to_remove = map.len().saturating_sub(20);
+            for (k, _) in finished_keys.into_iter().take(to_remove) {
+                map.remove(&k);
+            }
         }
     }
 }

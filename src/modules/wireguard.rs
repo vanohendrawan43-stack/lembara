@@ -63,6 +63,7 @@ fn default_port() -> u16 {
 pub fn is_valid_iface(name: &str) -> bool {
     let n = name.trim();
     !n.is_empty()
+        && !n.starts_with('-')
         && n.len() <= 15
         && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }

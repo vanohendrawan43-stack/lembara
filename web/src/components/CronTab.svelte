@@ -368,7 +368,7 @@
       <!-- Schedule Builder Box -->
       <div class="sched-box">
         <div class="row-between" style="margin-bottom: 10px; flex-wrap: wrap;">
-          <div style="display: flex; gap: 6px;">
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
             <button
               type="button"
               class={['mode-btn', schedMode === 'visual' && 'active']}
@@ -383,6 +383,7 @@
             >
               Mode Cron Manual (5-field)
             </button>
+            <span class="badge badge-muted mono" title="Scheduler Cron LEMBARA berjalan pada zona waktu UTC">Timezone: UTC</span>
           </div>
           <div class="summary-pill">
             <span>{humanSummary}</span>
@@ -572,13 +573,13 @@
   .type-chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .type-chip {
     padding: 6px 11px; border-radius: 7px; font-size: 12px; font-weight: 500;
-    background: #09090b; border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    background: var(--code-bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
   }
   .type-chip:hover { color: var(--text); border-color: var(--border-strong); }
   .type-chip.active { color: #34d399; border-color: rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.1); }
 
   .preset-info {
-    padding: 8px 10px; border-radius: 6px; background: #09090b; border: 1px solid var(--border);
+    padding: 8px 10px; border-radius: 6px; background: var(--code-bg); border: 1px solid var(--border);
     font-size: 12px; color: var(--text);
   }
 
@@ -591,13 +592,13 @@
     padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
     background: transparent; border: 1px solid transparent; color: var(--muted);
   }
-  .mode-btn.active { background: #1e1e24; border-color: var(--border-strong); color: #fafafa; }
+  .mode-btn.active { background: #1e1e24; border-color: var(--border-strong); color: var(--code-text); }
   .summary-pill {
     display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #34d399;
     background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3);
     padding: 4px 10px; border-radius: 999px;
   }
-  .summary-pill code { color: #fafafa; font-size: 11.5px; }
+  .summary-pill code { color: var(--code-text); font-size: 11.5px; }
 
   .type-badge {
     font-size: 10px; padding: 2px 6px; border-radius: 4px;
@@ -618,7 +619,7 @@
   }
   .modal { width: 100%; max-width: 820px; max-height: 80vh; display: flex; flex-direction: column; }
   .log-box {
-    background: #09090b; border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px; font-size: 12px; overflow: auto; max-height: 60vh; white-space: pre-wrap; color: #d4d4d8;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-size: 12px; overflow: auto; max-height: 60vh; white-space: pre-wrap; color: var(--code-text);
   }
 </style>

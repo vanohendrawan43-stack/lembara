@@ -177,9 +177,9 @@ pub async fn run_security_audit(state: &AppState) -> SecurityAuditReport {
         }
     }
 
-    // 7. Resource pressure check (RAM & Disk)
+    // 7. Resource pressure check (RAM & Disk) — lightweight snapshot without scanning /proc/<pid> (PERF-03)
     let st = state.clone();
-    if let Ok(snap) = tokio::task::spawn_blocking(move || monitor::collect_snapshot(&st)).await {
+    if let Ok(snap) = tokio::task::spawn_blocking(move || monitor::collect_light_snapshot(&st)).await {
         let ram_pct = if snap.mem_total_bytes > 0 {
             snap.mem_used_bytes as f64 / snap.mem_total_bytes as f64 * 100.0
         } else {

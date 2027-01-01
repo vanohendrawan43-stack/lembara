@@ -130,6 +130,15 @@ pub fn preset_for_ram(ram_tier: &str) -> RamPreset {
     }
 }
 
+pub fn detect_redis_conf_path() -> Option<&'static str> {
+    for p in ["/etc/redis/redis.conf", "/www/server/redis/redis.conf"] {
+        if Path::new(p).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn detect_nginx_conf_path() -> Option<&'static str> {
     for p in ["/etc/nginx/nginx.conf", "/www/server/nginx/conf/nginx.conf"] {
         if Path::new(p).is_file() {
@@ -314,7 +323,7 @@ pub fn get_overview() -> TunerOverview {
     let nginx_installed = crate::modules::nginx::detect_nginx_bin().is_some();
     let mariadb_installed =
         Path::new("/etc/mysql").is_dir() || Path::new("/usr/bin/mariadb").exists() || Path::new("/usr/bin/mysql").exists();
-    let redis_installed = Path::new("/etc/redis/redis.conf").exists();
+    let redis_installed = detect_redis_conf_path().is_some();
 
     let mut nginx = rec.nginx.clone();
     if let Some(conf_path) = detect_nginx_conf_path() {
@@ -378,17 +387,19 @@ pub fn get_overview() -> TunerOverview {
     }
 
     let mut redis = rec.redis.clone();
-    if let Ok(content) = std::fs::read_to_string("/etc/redis/redis.conf") {
-        for line in content.lines() {
-            let t = line.trim();
-            if let Some(v) = t.strip_prefix("maxmemory ") {
-                if let Ok(n) = v.trim().trim_end_matches("mb").trim_end_matches("MB").trim_end_matches('m').parse() {
-                    redis.maxmemory_mb = n;
+    if let Some(redis_path) = detect_redis_conf_path() {
+        if let Ok(content) = std::fs::read_to_string(redis_path) {
+            for line in content.lines() {
+                let t = line.trim();
+                if let Some(v) = t.strip_prefix("maxmemory ") {
+                    if let Ok(n) = v.trim().trim_end_matches("mb").trim_end_matches("MB").trim_end_matches('m').parse() {
+                        redis.maxmemory_mb = n;
+                    }
+                } else if let Some(v) = t.strip_prefix("maxmemory-policy ") {
+                    redis.maxmemory_policy = v.trim().to_string();
+                } else if let Some(v) = t.strip_prefix("appendonly ") {
+                    redis.appendonly = v.trim().eq_ignore_ascii_case("yes");
                 }
-            } else if let Some(v) = t.strip_prefix("maxmemory-policy ") {
-                redis.maxmemory_policy = v.trim().to_string();
-            } else if let Some(v) = t.strip_prefix("appendonly ") {
-                redis.appendonly = v.trim().eq_ignore_ascii_case("yes");
             }
         }
     }
@@ -498,6 +509,14 @@ pub async fn apply_mariadb_tuning(cfg: MariaDbTuning) -> Result<String, String> 
                     let _ = std::fs::remove_file(target);
                 }
             }
+            // Restart MariaDB/MySQL back up after restoring previous config (BUG-10)
+            for svc in ["mariadb", "mysql"] {
+                if let Ok(out) = Command::new("systemctl").args(["restart", svc]).output().await {
+                    if out.status.success() {
+                        break;
+                    }
+                }
+            }
             return Err("Gagal restart MariaDB/MySQL setelah tuning (rollback dilakukan)".to_string());
         }
         Ok(format!("Tuning MariaDB diterapkan ke {} & service di-restart.", target))
@@ -514,26 +533,32 @@ pub async fn apply_redis_tuning(cfg: RedisTuning) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
         use tokio::process::Command;
-        let path = "/etc/redis/redis.conf";
+        let path = detect_redis_conf_path()
+            .ok_or_else(|| "File redis.conf tidak ditemukan (pastikan Redis terpasang)".to_string())?;
         let existing = std::fs::read_to_string(path)
-            .map_err(|_| "File /etc/redis/redis.conf tidak ditemukan (pastikan Redis terpasang)".to_string())?;
+            .map_err(|e| format!("Gagal membaca {}: {}", path, e))?;
         let updated = apply_redis_conf_lines(&existing, &cfg)?;
         std::fs::write(path, &updated).map_err(|e| format!("Gagal menulis {}: {}", path, e))?;
 
-        let out = Command::new("systemctl")
-            .args(["restart", "redis-server"])
-            .output()
-            .await
-            .map_err(|e| format!("Gagal restart redis-server: {}", e))?;
-        if !out.status.success() {
-            let _ = std::fs::write(path, &existing);
-            let _ = Command::new("systemctl").args(["restart", "redis-server"]).output().await;
-            return Err(format!(
-                "Restart redis-server gagal (rollback dilakukan): {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let mut restarted = false;
+        let mut last_err = String::new();
+        for svc in ["redis-server", "redis"] {
+            if let Ok(out) = Command::new("systemctl").args(["restart", svc]).output().await {
+                if out.status.success() {
+                    restarted = true;
+                    break;
+                }
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            }
         }
-        Ok("Tuning Redis diterapkan ke /etc/redis/redis.conf & redis-server di-restart.".to_string())
+        if !restarted {
+            let _ = std::fs::write(path, &existing);
+            for svc in ["redis-server", "redis"] {
+                let _ = Command::new("systemctl").args(["restart", svc]).output().await;
+            }
+            return Err(format!("Restart Redis gagal (rollback dilakukan): {}", last_err));
+        }
+        Ok(format!("Tuning Redis diterapkan ke {} & service Redis di-restart.", path))
     }
 }
 

@@ -99,8 +99,50 @@ pub fn list_accounts(db: &Database) -> Result<Vec<SftpAccount>, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn check_sshd_include_dir() -> Result<(), String> {
+    let Ok(cfg) = std::fs::read_to_string("/etc/ssh/sshd_config") else {
+        return Ok(());
+    };
+    let has_inc = cfg.lines().any(|raw| {
+        let l = raw.trim();
+        !l.starts_with('#')
+            && l.to_ascii_lowercase().starts_with("include ")
+            && l.contains("sshd_config.d")
+    });
+    if !has_inc {
+        return Err(
+            "File /etc/ssh/sshd_config belum memuat 'Include /etc/ssh/sshd_config.d/*.conf'. Tambahkan baris tersebut terlebih dahulu."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_chroot_parent_ownership(root_dir: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    let mut cur = Path::new(root_dir).parent();
+    while let Some(p) = cur {
+        if let Ok(meta) = std::fs::metadata(p) {
+            if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+                return Err(format!(
+                    "Syarat OpenSSH ChrootDirectory tidak terpenuhi: direktori induk '{}' harus dimiliki root:root dan tidak boleh group/world-writable (mode saat ini {:o}, uid={}).",
+                    p.display(),
+                    meta.mode() & 0o777,
+                    meta.uid()
+                ));
+            }
+        }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 async fn write_and_reload_sshd(accounts: &[SftpAccount]) -> Result<(), String> {
     use tokio::process::Command;
+    check_sshd_include_dir()?;
     let conf_path = "/etc/ssh/sshd_config.d/lembara-sftp.conf";
     let old = std::fs::read_to_string(conf_path).ok();
     let _ = std::fs::create_dir_all("/etc/ssh/sshd_config.d");
@@ -172,10 +214,24 @@ pub async fn create_account(db: &Database, req: CreateSftpRequest) -> Result<Sft
     #[cfg(target_os = "linux")]
     {
         use tokio::process::Command;
+        check_sshd_include_dir()?;
         let _ = std::fs::create_dir_all(&root_dir);
+        let canon = std::fs::canonicalize(&root_dir)
+            .map_err(|e| format!("Gagal memverifikasi root_dir '{}': {}", root_dir, e))?;
+        let canon_str = canon.to_string_lossy().to_string();
+        let _ = validate_sftp_root_dir(&canon_str)?;
+        check_chroot_parent_ownership(&canon_str)?;
+
+        // Reject if Linux user already exists so we never overwrite an existing system/user password (BUG-06)
+        if let Ok(id_out) = Command::new("id").arg(&username).output().await {
+            if id_out.status.success() {
+                return Err(format!("User Linux '{}' sudah ada di sistem", username));
+            }
+        }
+
         // OpenSSH ChrootDirectory requires root ownership & no group/other write on chroot root
-        let _ = Command::new("chown").args(["root:root", &root_dir]).output().await;
-        let _ = Command::new("chmod").args(["755", &root_dir]).output().await;
+        let _ = Command::new("chown").args(["root:root", &canon_str]).output().await;
+        let _ = Command::new("chmod").args(["755", &canon_str]).output().await;
 
         let add = Command::new("useradd")
             .args(["-M", "-s", "/usr/sbin/nologin", "-d", "/", &username])
@@ -184,15 +240,13 @@ pub async fn create_account(db: &Database, req: CreateSftpRequest) -> Result<Sft
             .map_err(|e| format!("Gagal menjalankan useradd: {}", e))?;
         if !add.status.success() {
             let err = String::from_utf8_lossy(&add.stderr).trim().to_string();
-            if !err.contains("already exists") {
-                return Err(format!("useradd gagal: {}", err));
-            }
+            return Err(format!("useradd gagal: {}", err));
         }
         set_linux_password(&username, &req.password).await?;
 
         // For non-readonly SFTP accounts, ensure a writable subfolder inside the root-owned ChrootDirectory
         if !req.readonly {
-            let uploads_dir = format!("{}/uploads", root_dir.trim_end_matches('/'));
+            let uploads_dir = format!("{}/uploads", canon_str.trim_end_matches('/'));
             let _ = std::fs::create_dir_all(&uploads_dir);
             let owner = format!("{}:{}", username, username);
             let _ = Command::new("chown").args([&owner, &uploads_dir]).output().await;
@@ -250,6 +304,25 @@ pub async fn delete_account(db: &Database, id: i64) -> Result<String, String> {
         .find(|a| a.id == id)
         .ok_or_else(|| "Akun SFTP tidak ditemukan".to_string())?;
 
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::process::Command;
+        let _ = Command::new("pkill").args(["-u", &acc.username]).output().await;
+        let del_out = Command::new("userdel")
+            .arg(&acc.username)
+            .output()
+            .await
+            .map_err(|e| format!("Gagal menjalankan userdel: {}", e))?;
+        // Exit code 6 means user does not exist in /etc/passwd — safe to continue
+        if !del_out.status.success() && del_out.status.code() != Some(6) {
+            return Err(format!(
+                "userdel gagal untuk '{}': {}",
+                acc.username,
+                String::from_utf8_lossy(&del_out.stderr).trim()
+            ));
+        }
+    }
+
     db.with_conn(|conn| {
         conn.execute("DELETE FROM sftp_accounts WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -258,8 +331,6 @@ pub async fn delete_account(db: &Database, id: i64) -> Result<String, String> {
 
     #[cfg(target_os = "linux")]
     {
-        use tokio::process::Command;
-        let _ = Command::new("userdel").arg(&acc.username).output().await;
         let all = list_accounts(db)?;
         write_and_reload_sshd(&all).await?;
     }

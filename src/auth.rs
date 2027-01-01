@@ -215,21 +215,32 @@ pub fn totp_at(secret_b32: &str, unix_secs: u64) -> Option<String> {
     Some(format!("{:06}", binary % 1_000_000))
 }
 
-pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
+/// Verifies a 6-digit RFC 6238 TOTP code within the [-30s, 0, +30s] window
+/// and rejects any step `<= last_step` to prevent replay attacks (SEC-07).
+pub fn verify_totp_step(secret_b32: &str, code: &str, last_step: u64) -> Option<u64> {
     let clean = code.trim();
     if clean.len() != 6 || !clean.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let now = Utc::now().timestamp().max(0) as u64;
     for delta in [-30i64, 0, 30] {
         let t = (now as i64 + delta).max(0) as u64;
+        let step = t / 30;
+        if step <= last_step {
+            continue;
+        }
         if let Some(expected) = totp_at(secret_b32, t) {
             if constant_time_eq(&expected, clean) {
-                return true;
+                return Some(step);
             }
         }
     }
-    false
+    None
+}
+
+#[cfg(test)]
+pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
+    verify_totp_step(secret_b32, code, 0).is_some()
 }
 
 #[cfg(test)]
@@ -262,5 +273,14 @@ mod tests {
         let code = totp_at(&secret, now).expect("should generate code");
         assert!(verify_totp(&secret, &code));
         assert!(!verify_totp(&secret, "000000") || code == "000000");
+    }
+
+    #[test]
+    fn test_totp_replay_rejected() {
+        let secret = generate_totp_secret();
+        let now = Utc::now().timestamp().max(0) as u64;
+        let code = totp_at(&secret, now).expect("should generate code");
+        let step = verify_totp_step(&secret, &code, 0).expect("first verification succeeds");
+        assert!(verify_totp_step(&secret, &code, step).is_none());
     }
 }

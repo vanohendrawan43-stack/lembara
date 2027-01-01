@@ -370,7 +370,7 @@
   .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
   .muted { color: var(--muted); }
   .token-box {
-    background: #070a10; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; font-size: 12px; word-break: break-all; color: var(--accent);
   }
   .node-card {

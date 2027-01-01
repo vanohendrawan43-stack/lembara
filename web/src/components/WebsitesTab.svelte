@@ -986,7 +986,7 @@
     background: transparent; color: var(--muted); border: 1px solid transparent; cursor: pointer;
   }
   .stab:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
-  .stab.active { color: #fafafa; background: #1e1e24; border-color: var(--border-strong); }
+  .stab.active { color: var(--code-text); background: #1e1e24; border-color: var(--border-strong); }
 
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .section-title { font-size: 14.5px; font-weight: 600; }
@@ -1002,7 +1002,7 @@
   .type-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; margin-bottom: 14px; }
   .type-card {
     display: flex; flex-direction: column; gap: 3px; text-align: left;
-    padding: 10px 12px; border-radius: 8px; background: #09090b;
+    padding: 10px 12px; border-radius: 8px; background: var(--code-bg);
     border: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 12.5px;
   }
   .type-card span { font-size: 11px; }
@@ -1010,19 +1010,19 @@
 
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
   .chip {
-    background: #09090b; border: 1px solid var(--border-strong); color: var(--text);
+    background: var(--code-bg); border: 1px solid var(--border-strong); color: var(--text);
     border-radius: 6px; padding: 4px 8px; font-size: 11.5px; cursor: pointer;
   }
   .chip:hover { border-color: #10b981; }
 
   .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
-  .kpi { background: #09090b; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .kpi { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
   .kpi strong { font-size: 18px; }
 
   .sec-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: rgba(255, 255, 255, 0.015); }
   .log-box {
-    background: #09090b; border: 1px solid var(--border-strong); border-radius: 7px;
-    padding: 10px; font-size: 11.5px; overflow: auto; max-height: 420px; white-space: pre-wrap; color: #d4d4d8;
+    background: var(--code-bg); border: 1px solid var(--border-strong); border-radius: 7px;
+    padding: 10px; font-size: 11.5px; overflow: auto; max-height: 420px; white-space: pre-wrap; color: var(--code-text);
   }
 
   .modal-backdrop {

@@ -30,6 +30,7 @@ pub struct UserRecord {
     pub role: String,
     pub totp_secret: String,
     pub totp_enabled: bool,
+    pub totp_last_step: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +211,7 @@ impl Database {
         // Safe idempotent migrations for 2FA TOTP, cluster TLS fingerprint & cron presets on existing databases
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
             "ALTER TABLE cluster_nodes ADD COLUMN tls_fingerprint TEXT NOT NULL DEFAULT ''",
             [],
@@ -266,7 +268,7 @@ impl Database {
     pub fn find_user(&self, username: &str) -> Result<Option<UserRecord>, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, username, password_hash, role, totp_secret, totp_enabled FROM users WHERE username = ?1")
+            .prepare("SELECT id, username, password_hash, role, totp_secret, totp_enabled, totp_last_step FROM users WHERE username = ?1")
             .map_err(|e| e.to_string())?;
         let mut rows = stmt
             .query_map(params![username], |row| {
@@ -277,6 +279,7 @@ impl Database {
                     role: row.get(3)?,
                     totp_secret: row.get(4)?,
                     totp_enabled: row.get::<_, i64>(5)? != 0,
+                    totp_last_step: row.get::<_, i64>(6).unwrap_or(0),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -322,6 +325,16 @@ impl Database {
             params![secret, if enabled { 1 } else { 0 }, now, username],
         )
         .map_err(|e| format!("Gagal update TOTP: {}", e))?;
+        Ok(())
+    }
+
+    pub fn update_totp_last_step(&self, username: &str, step: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "UPDATE users SET totp_last_step = ?1 WHERE username = ?2",
+            params![step, username],
+        )
+        .map_err(|e| format!("Gagal update totp_last_step: {}", e))?;
         Ok(())
     }
 

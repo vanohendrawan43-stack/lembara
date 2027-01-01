@@ -509,6 +509,8 @@ pub async fn control_php_fpm(version: &str, action: &str) -> Result<String, Stri
     #[cfg(target_os = "linux")]
     {
         use tokio::process::Command;
+        let aa_ver = ver.replace('.', "");
+        let aa_init = format!("/etc/init.d/php-fpm-{}", aa_ver);
         let svc = format!("php{}-fpm", ver);
         let out = Command::new("systemctl")
             .args([action, &svc])
@@ -516,10 +518,23 @@ pub async fn control_php_fpm(version: &str, action: &str) -> Result<String, Stri
             .await
             .map_err(|e| format!("Gagal menjalankan systemctl: {}", e))?;
         if out.status.success() {
-            Ok(format!("{} berhasil di-{}", svc, action))
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            return Ok(format!("{} berhasil di-{}", svc, action));
         }
+        // Fallback for aaPanel custom PHP-FPM service (`php-fpm-74`, etc.) (BUG-10)
+        let aa_svc = format!("php-fpm-{}", aa_ver);
+        if let Ok(aa_out) = Command::new("systemctl").args([action, &aa_svc]).output().await {
+            if aa_out.status.success() {
+                return Ok(format!("{} berhasil di-{}", aa_svc, action));
+            }
+        }
+        if Path::new(&aa_init).exists() {
+            if let Ok(init_out) = Command::new(&aa_init).arg(action).output().await {
+                if init_out.status.success() {
+                    return Ok(format!("{} berhasil di-{}", aa_svc, action));
+                }
+            }
+        }
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 

@@ -1,7 +1,12 @@
 :root {
   --bg: #09090b;
+  --bg-elev: #111114;
+  --bg-card: #18181c;
   --surface: #111114;
   --surface-2: #18181c;
+  --code-bg: #09090b;
+  --code-text: #d4d4d8;
+  --spark-mem: #e4e4e7;
   --border: #232329;
   --border-strong: #32323c;
   --text: #f4f4f5;
@@ -16,8 +21,13 @@
 
 [data-theme="light"] {
   --bg: #f8fafc;
+  --bg-elev: #ffffff;
+  --bg-card: #f1f5f9;
   --surface: #ffffff;
   --surface-2: #f1f5f9;
+  --code-bg: #f1f5f9;
+  --code-text: #0f172a;
+  --spark-mem: #334155;
   --border: #e2e8f0;
   --border-strong: #cbd5e1;
   --text: #0f172a;

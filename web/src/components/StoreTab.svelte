@@ -523,7 +523,7 @@
     padding: 6px 12px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
   }
   .vtab.active {
-    background: var(--bg-elev, #27272a); color: var(--text, #fafafa); border-color: var(--accent, #38bdf8);
+    background: var(--surface-2); color: var(--text); border-color: var(--accent, #38bdf8);
   }
   .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
   .stack { display: flex; flex-direction: column; gap: 14px; }
@@ -544,7 +544,7 @@
     flex-direction: column;
   }
   .log-box {
-    background: #070a10;
+    background: var(--code-bg);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 12px;
@@ -552,7 +552,7 @@
     max-height: 280px;
     overflow: auto;
     white-space: pre-wrap;
-    color: #cbd5e1;
+    color: var(--code-text);
   }
   .alert-danger {
     padding: 10px 12px; border-radius: 8px; font-size: 13px;

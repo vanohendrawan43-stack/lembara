@@ -25,6 +25,7 @@
     access_key: '',
     secret_key: '',
     has_secret_key: false,
+    allow_local_endpoint: false,
   });
   let cloudObjects = $state([]);
   let cloudLoading = $state(false);
@@ -287,6 +288,7 @@
         access_key: cfg.access_key || '',
         secret_key: '',
         has_secret_key: !!cfg.has_secret_key,
+        allow_local_endpoint: !!cfg.allow_local_endpoint,
       };
       if (cfg.endpoint && cfg.bucket && cfg.access_key && cfg.has_secret_key) {
         const res = await apiFetch('/cloud/objects');
@@ -317,6 +319,7 @@
           prefix: cloudCfg.prefix,
           access_key: cloudCfg.access_key,
           secret_key: cloudCfg.secret_key,
+          allow_local_endpoint: !!cloudCfg.allow_local_endpoint,
         }),
       });
       cloudCfg.has_secret_key = !!res.config?.has_secret_key;
@@ -625,6 +628,10 @@
             <input type="checkbox" bind:checked={cloudCfg.enabled} />
             <span>Aktifkan Off-Site Cloud Backup (Streaming AWS SigV4)</span>
           </label>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 12.5px;" class="muted">
+            <input type="checkbox" bind:checked={cloudCfg.allow_local_endpoint} />
+            <span>Izinkan Endpoint Lokal / LAN (khusus MinIO lokal, mis. 127.0.0.1:9000 / 192.168.x.x)</span>
+          </label>
           <label class="field">
             <span>Endpoint URL</span>
             <input class="input mono" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com" bind:value={cloudCfg.endpoint} />
@@ -776,14 +783,14 @@
     background: transparent; color: var(--muted); border: 1px solid transparent; cursor: pointer;
   }
   .vtab:hover:not(:disabled) { color: var(--text); background: rgba(255, 255, 255, 0.04); }
-  .vtab.active { color: #fafafa; background: #1e1e24; border-color: var(--border-strong); }
+  .vtab.active { color: var(--code-text); background: #1e1e24; border-color: var(--border-strong); }
   .vtab:disabled { opacity: 0.45; cursor: not-allowed; }
 
   .root-card { padding: 14px 16px; }
   .badge-ok { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #34d399; }
   .badge-warn { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(245, 158, 11, 0.15); color: #fbbf24; }
   .secret-pill {
-    padding: 5px 10px; border-radius: 6px; background: #09090b; border: 1px solid var(--border-strong);
+    padding: 5px 10px; border-radius: 6px; background: var(--code-bg); border: 1px solid var(--border-strong);
     color: #34d399; font-size: 12.5px; user-select: all;
   }
   .root-form { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }

@@ -363,7 +363,10 @@ pub fn generate_app_unit_file(req: &CreateAppServiceRequest) -> Result<String, S
                 k
             ));
         }
-        let escaped_v = v.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_v = v
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
         env_lines.push(format!("Environment=\"{}={}\"", k, escaped_v));
     }
 
@@ -601,7 +604,11 @@ mod tests {
             working_dir: "/www/wwwroot/api".to_string(),
             exec_start: "/usr/bin/node dist/server.js".to_string(),
             user: "www-data".to_string(),
-            env_vars: vec!["NODE_ENV=production".to_string(), "PORT=3000".to_string()],
+            env_vars: vec![
+                "NODE_ENV=production".to_string(),
+                "PORT=3000".to_string(),
+                "DATABASE_URL=postgres://u:p%40ss@127.0.0.1/db".to_string(),
+            ],
             memory_max_mb: Some(512),
             cpu_quota_percent: Some(100),
             auto_start: true,
@@ -611,6 +618,7 @@ mod tests {
         assert!(unit.contains("WorkingDirectory=/www/wwwroot/api"));
         assert!(unit.contains("ExecStart=/usr/bin/node dist/server.js"));
         assert!(unit.contains("Environment=\"NODE_ENV=production\""));
+        assert!(unit.contains("Environment=\"DATABASE_URL=postgres://u:p%%40ss@127.0.0.1/db\""));
         assert!(unit.contains("MemoryMax=512M"));
         assert!(unit.contains("CPUQuota=100%"));
         assert!(unit.contains("Restart=always"));

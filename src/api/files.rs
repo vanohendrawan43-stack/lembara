@@ -234,7 +234,17 @@ pub(super) async fn files_upload(
     };
 
     let mut uploaded = Vec::new();
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("Stream multipart upload terputus: {}", e),
+                );
+            }
+        };
         let filename = field.file_name().unwrap_or("upload.bin").to_string();
         let dir = q.dir.clone();
         let fname = filename.clone();
@@ -258,15 +268,24 @@ pub(super) async fn files_upload(
 
         let mut written: u64 = 0;
         let mut write_err: Option<String> = None;
-        while let Ok(Some(chunk)) = field.chunk().await {
-            written += chunk.len() as u64;
-            if written > files::MAX_DOWNLOAD_BYTES {
-                write_err = Some("File upload melebihi batas 100 MB".to_string());
-                break;
-            }
-            if let Err(e) = out_file.write_all(&chunk).await {
-                write_err = Some(format!("Gagal menulis chunk upload: {}", e));
-                break;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    written += chunk.len() as u64;
+                    if written > files::MAX_DOWNLOAD_BYTES {
+                        write_err = Some("File upload melebihi batas 100 MB".to_string());
+                        break;
+                    }
+                    if let Err(e) = out_file.write_all(&chunk).await {
+                        write_err = Some(format!("Gagal menulis chunk upload: {}", e));
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    write_err = Some(format!("Transfer file upload terputus: {}", e));
+                    break;
+                }
             }
         }
 

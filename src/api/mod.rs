@@ -793,4 +793,46 @@ mod tests {
         assert!(csp.contains("object-src 'self'"));
         assert!(!csp.contains("sandbox"));
     }
+
+    #[tokio::test]
+    async fn test_viewer_rbac_hardening_paket1() {
+        use axum::body::to_bytes;
+
+        let state = test_state();
+        let _ = cron_mod::create_job(
+            &state.db,
+            cron_mod::CreateCronRequest {
+                name: "secret-job".to_string(),
+                schedule: "0 2 * * *".to_string(),
+                command: "curl -H 'Authorization: Bearer SUPERSECRET' https://example.com".to_string(),
+                job_type: "shell".to_string(),
+                preset_config: "{}".to_string(),
+                retention_count: 7,
+            },
+        );
+        let cookie = cookie_for(&state, "view", "viewer");
+        let app = api_router().with_state(state);
+
+        // Sensitive endpoints must return 403 for viewer (SEC-02)
+        for uri in ["/sftp/accounts", "/nginx/vhost/read?file=default.conf", "/docker/stacks"] {
+            let resp = app
+                .clone()
+                .oneshot(req_with_addr(Method::GET, uri, Some(&cookie), ""))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "viewer GET {} must be 403", uri);
+        }
+
+        // Cron job shell command must be redacted for viewer
+        let resp = app
+            .clone()
+            .oneshot(req_with_addr(Method::GET, "/cron/jobs", Some(&cookie), ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("SUPERSECRET"), "shell secret leaked to viewer: {}", text);
+        assert!(text.contains("[REDACTED]"));
+    }
 }

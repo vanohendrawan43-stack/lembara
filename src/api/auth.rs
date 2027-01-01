@@ -3,26 +3,52 @@ use super::{
     TotpDisableRequest, TotpVerifyRequest,
 };
 use crate::auth::{
-    generate_totp_secret, hash_password, issue_jwt, verify_password, verify_totp,
+    generate_totp_secret, hash_password, issue_jwt, verify_password, verify_totp_step,
     SESSION_COOKIE_NAME,
 };
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use std::net::SocketAddr;
 
+/// Decrypts user `totp_secret` with backward-compatible plaintext auto-migration to `v3:` (SEC-07).
+fn resolve_totp_secret(state: &AppState, user: &crate::db::UserRecord) -> Option<String> {
+    if user.totp_secret.is_empty() {
+        return None;
+    }
+    if crate::crypto::is_encrypted_vault_value(&user.totp_secret) {
+        let (plain, needs_mig) = crate::crypto::decrypt_secret_with_fallback(
+            &user.totp_secret,
+            state.config.effective_vault_key(),
+            &state.config.jwt_secret,
+        )?;
+        if needs_mig {
+            let re_enc = crate::crypto::encrypt_secret(&plain, state.config.effective_vault_key());
+            let _ = state.db.set_totp(&user.username, &re_enc, user.totp_enabled);
+        }
+        Some(plain)
+    } else {
+        // Legacy plaintext TOTP secret: auto-migrate to v3 encrypted format
+        let enc = crate::crypto::encrypt_secret(&user.totp_secret, state.config.effective_vault_key());
+        let _ = state.db.set_totp(&user.username, &enc, user.totp_enabled);
+        Some(user.totp_secret.clone())
+    }
+}
+
 pub(super) async fn login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     jar: CookieJar,
     Json(payload): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    let ip = addr.ip();
+    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let ip = state.config.effective_client_ip(addr.ip(), xff);
     if let Some(secs) = state.rate_limiter.check_locked(ip) {
         return err_resp(
             StatusCode::TOO_MANY_REQUESTS,
@@ -36,10 +62,15 @@ pub(super) async fn login(
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    let valid = user_opt
-        .as_ref()
-        .map(|u| verify_password(&payload.password, &u.password_hash))
-        .unwrap_or(false);
+    let valid = if let Some(ref u) = user_opt {
+        let pw = payload.password.clone();
+        let hash = u.password_hash.clone();
+        tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     if !valid {
         let (attempts, locked) = state.rate_limiter.record_failure(ip);
@@ -61,7 +92,9 @@ pub(super) async fn login(
         if code.is_empty() {
             return Json(serde_json::json!({ "requires_totp": true })).into_response();
         }
-        if !verify_totp(&user.totp_secret, code) {
+        let plain_secret = resolve_totp_secret(&state, &user).unwrap_or_default();
+        let matched_step = verify_totp_step(&plain_secret, code, user.totp_last_step.max(0) as u64);
+        let Some(step) = matched_step else {
             let (attempts, locked) = state.rate_limiter.record_failure(ip);
             state.db.log_audit(
                 &user.username,
@@ -69,10 +102,11 @@ pub(super) async fn login(
                 "AUTH_TOTP",
                 "panel",
                 "FAILED",
-                &format!("Kode 2FA salah ke-{} (locked={})", attempts, locked),
+                &format!("Kode 2FA salah/replay ke-{} (locked={})", attempts, locked),
             );
-            return err_resp(StatusCode::UNAUTHORIZED, "Kode 2FA Authenticator salah");
-        }
+            return err_resp(StatusCode::UNAUTHORIZED, "Kode 2FA Authenticator salah atau sudah digunakan");
+        };
+        let _ = state.db.update_totp_last_step(&user.username, step as i64);
     }
 
     state.rate_limiter.record_success(ip);
@@ -178,13 +212,20 @@ pub(super) async fn change_password(
         return err_resp(StatusCode::NOT_FOUND, "User tidak ditemukan");
     };
 
-    if !verify_password(&payload.current_password, &user.password_hash) {
+    let cur_pw = payload.current_password.clone();
+    let cur_hash = user.password_hash.clone();
+    let ok_cur = tokio::task::spawn_blocking(move || verify_password(&cur_pw, &cur_hash))
+        .await
+        .unwrap_or(false);
+    if !ok_cur {
         return err_resp(StatusCode::BAD_REQUEST, "Password saat ini salah");
     }
 
-    let new_hash = match hash_password(&payload.new_password) {
-        Ok(h) => h,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let new_pw = payload.new_password.clone();
+    let new_hash = match tokio::task::spawn_blocking(move || hash_password(&new_pw)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
     if let Err(e) = state.db.update_password(&claims.sub, &new_hash) {
@@ -219,7 +260,8 @@ pub(super) async fn totp_setup(
         }
     }
     let secret = generate_totp_secret();
-    if let Err(e) = state.db.set_totp(&claims.sub, &secret, false) {
+    let enc_secret = crate::crypto::encrypt_secret(&secret, state.config.effective_vault_key());
+    if let Err(e) = state.db.set_totp(&claims.sub, &enc_secret, false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     let otpauth_uri = format!(
@@ -245,15 +287,17 @@ pub(super) async fn totp_verify(
     let Some(user) = state.db.find_user(&claims.sub).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "User tidak ditemukan");
     };
-    if user.totp_secret.is_empty() {
+    let Some(plain_secret) = resolve_totp_secret(&state, &user) else {
         return err_resp(StatusCode::BAD_REQUEST, "Jalankan setup 2FA terlebih dahulu");
-    }
-    if !verify_totp(&user.totp_secret, &payload.code) {
+    };
+    let Some(step) = verify_totp_step(&plain_secret, &payload.code, user.totp_last_step.max(0) as u64) else {
         return err_resp(StatusCode::BAD_REQUEST, "Kode 6 digit tidak cocok. Pastikan jam perangkat sinkron.");
-    }
-    if let Err(e) = state.db.set_totp(&claims.sub, &user.totp_secret, true) {
+    };
+    let enc_secret = crate::crypto::encrypt_secret(&plain_secret, state.config.effective_vault_key());
+    if let Err(e) = state.db.set_totp(&claims.sub, &enc_secret, true) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    let _ = state.db.update_totp_last_step(&claims.sub, step as i64);
     state.db.log_audit(&claims.sub, &addr.ip().to_string(), "AUTH_TOTP_ENABLE", &claims.sub, "OK", "2FA TOTP diaktifkan");
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -270,12 +314,18 @@ pub(super) async fn totp_disable(
     let Some(user) = state.db.find_user(&claims.sub).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "User tidak ditemukan");
     };
-    if !verify_password(&payload.password, &user.password_hash) {
+    let pw = payload.password.clone();
+    let hash = user.password_hash.clone();
+    let ok_pw = tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+        .await
+        .unwrap_or(false);
+    if !ok_pw {
         return err_resp(StatusCode::BAD_REQUEST, "Password salah");
     }
     if let Err(e) = state.db.set_totp(&claims.sub, "", false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    let _ = state.db.update_totp_last_step(&claims.sub, 0);
     state.db.log_audit(&claims.sub, &addr.ip().to_string(), "AUTH_TOTP_DISABLE", &claims.sub, "OK", "2FA TOTP dinonaktifkan");
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -316,9 +366,11 @@ pub(super) async fn users_create(
         "admin" | "operator" | "viewer" => payload.role.trim(),
         _ => return err_resp(StatusCode::BAD_REQUEST, "Role harus admin, operator, atau viewer"),
     };
-    let hash = match hash_password(&payload.password) {
-        Ok(h) => h,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let pw = payload.password.clone();
+    let hash = match tokio::task::spawn_blocking(move || hash_password(&pw)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     match state.db.create_user(uname, &hash, role) {
         Ok(()) => {
@@ -362,8 +414,8 @@ pub(super) async fn users_delete(
 }
 
 pub(super) async fn sftp_list(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
-    if extract_claims(&jar, &state).is_none() {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    if let Err(resp) = super::require_admin(&jar, &state) {
+        return resp;
     }
     match crate::modules::sftp::list_accounts(&state.db) {
         Ok(accounts) => Json(serde_json::json!({ "accounts": accounts })).into_response(),

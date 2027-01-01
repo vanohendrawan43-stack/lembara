@@ -55,14 +55,44 @@ pub fn load_config(db: &Database) -> AlertConfig {
         .unwrap_or_default()
 }
 
-pub fn save_config(db: &Database, cfg: &AlertConfig) -> Result<(), String> {
+/// Loads `AlertConfig` with automatic decryption & plaintext-to-v3 vault migration for `bearer_token` (SEC-07).
+pub fn load_config_vault(db: &Database, primary_key: &str, fallback_key: &str) -> AlertConfig {
+    let mut cfg = load_config(db);
+    if cfg.bearer_token.trim().is_empty() {
+        return cfg;
+    }
+    if crate::crypto::is_encrypted_vault_value(&cfg.bearer_token) {
+        if let Some((plain, needs_mig)) = crate::crypto::decrypt_secret_with_fallback(
+            &cfg.bearer_token,
+            primary_key,
+            fallback_key,
+        ) {
+            cfg.bearer_token = plain;
+            if needs_mig {
+                let _ = save_config_vault(db, primary_key, &cfg);
+            }
+        }
+    } else {
+        // Legacy plaintext bearer_token: auto-migrate to v3 encrypted format
+        let _ = save_config_vault(db, primary_key, &cfg);
+    }
+    cfg
+}
+
+pub fn save_config_vault(db: &Database, vault_key: &str, cfg: &AlertConfig) -> Result<(), String> {
     if !cfg.webhook_url.is_empty()
         && !cfg.webhook_url.starts_with("http://")
         && !cfg.webhook_url.starts_with("https://")
     {
         return Err("Webhook URL harus diawali http:// atau https://".to_string());
     }
-    let raw = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+    let mut to_store = cfg.clone();
+    if !to_store.bearer_token.trim().is_empty()
+        && !crate::crypto::is_encrypted_vault_value(&to_store.bearer_token)
+    {
+        to_store.bearer_token = crate::crypto::encrypt_secret(to_store.bearer_token.trim(), vault_key);
+    }
+    let raw = serde_json::to_string(&to_store).map_err(|e| e.to_string())?;
     db.set_setting(ALERT_SETTINGS_KEY, &raw)
 }
 
@@ -130,7 +160,11 @@ pub fn spawn_alert_monitor(state: crate::state::AppState) {
 
         loop {
             interval.tick().await;
-            let cfg = load_config(&state.db);
+            let cfg = load_config_vault(
+                &state.db,
+                state.config.effective_vault_key(),
+                &state.config.jwt_secret,
+            );
             if !cfg.enabled || cfg.webhook_url.trim().is_empty() {
                 continue;
             }

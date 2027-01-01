@@ -452,7 +452,7 @@
   }
   .modal { width: 100%; max-width: 860px; max-height: 82vh; display: flex; flex-direction: column; }
   .log-box {
-    background: #070a10; border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px; font-size: 12px; overflow: auto; max-height: 62vh; white-space: pre-wrap; color: #cbd5e1;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-size: 12px; overflow: auto; max-height: 62vh; white-space: pre-wrap; color: var(--code-text);
   }
 </style>

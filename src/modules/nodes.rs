@@ -273,6 +273,7 @@ pub fn build_node_http_client(
 
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
 
     let client = if tls_verified {
@@ -311,6 +312,7 @@ pub fn validate_remote_service_action(unit: &str, action: &str) -> Result<(), St
 pub fn validate_remote_container_action(cid: &str, action: &str) -> Result<(), String> {
     let c = cid.trim();
     if c.is_empty()
+        || c.starts_with('-')
         || c.len() > 128
         || !c
             .chars()
@@ -527,6 +529,8 @@ mod tests {
         assert!(validate_remote_service_action("nginx.service", "rm -rf").is_err());
 
         assert!(validate_remote_container_action("web_app-1", "restart").is_ok());
+        assert!(validate_remote_container_action("-f", "stop").is_err());
+        assert!(validate_remote_container_action("--all", "stop").is_err());
         assert!(validate_remote_container_action("bad;id", "start").is_err());
         assert!(validate_remote_container_action("web_app-1", "exec").is_err());
     }

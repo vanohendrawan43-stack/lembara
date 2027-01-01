@@ -96,12 +96,13 @@ pub async fn handle_terminal_ws(mut socket: WebSocket) {
     });
 
     let master = pair.master;
+    let mut utf8_pending: Vec<u8> = Vec::new();
 
     loop {
         tokio::select! {
             Some(chunk) = rx.recv() => {
-                let text = String::from_utf8_lossy(&chunk).to_string();
-                if socket.send(Message::Text(text.into())).await.is_err() {
+                let text = decode_utf8_stream_chunk(&mut utf8_pending, &chunk);
+                if !text.is_empty() && socket.send(Message::Text(text.into())).await.is_err() {
                     break;
                 }
             }
@@ -141,9 +142,71 @@ pub async fn handle_terminal_ws(mut socket: WebSocket) {
         }
     }
 
+    drop(writer);
+    drop(master);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = child.kill();
         let _ = child.wait();
     })
     .await;
+}
+
+/// Decodes a PTY byte chunk while preserving incomplete trailing multi-byte UTF-8 sequences
+/// across buffer boundaries so box-drawing chars (`htop`/`tmux`) never corrupt (BUG-11).
+pub fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    pending.extend_from_slice(chunk);
+    let mut out = String::new();
+    let mut idx = 0usize;
+
+    while idx < pending.len() {
+        match std::str::from_utf8(&pending[idx..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                idx = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(&String::from_utf8_lossy(&pending[idx..idx + valid_len]));
+                    idx += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        idx += bad_len;
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if idx >= pending.len() {
+        pending.clear();
+    } else if idx > 0 {
+        pending.drain(..idx);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_utf8_stream_chunk_splits_multibyte_cleanly() {
+        // Box-drawing char '─' is 3 bytes: [0xE2, 0x94, 0x80]
+        let mut pending = Vec::new();
+        let part1 = [b'A', 0xE2, 0x94];
+        let part2 = [0x80, b'B'];
+        let s1 = decode_utf8_stream_chunk(&mut pending, &part1);
+        assert_eq!(s1, "A");
+        assert_eq!(pending, vec![0xE2, 0x94]);
+        let s2 = decode_utf8_stream_chunk(&mut pending, &part2);
+        assert_eq!(s2, "─B");
+        assert!(pending.is_empty());
+    }
 }

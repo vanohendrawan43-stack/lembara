@@ -610,11 +610,29 @@ async fn run_preset_http_ping(cfg: &serde_json::Value) -> (String, String) {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_else(|| "GET".to_string());
-    if let Err(e) = crate::modules::files::validate_remote_url_host(url) {
-        return ("FAILED".to_string(), e);
+    let (parsed, host, port) = match crate::modules::files::validate_remote_url_host(url) {
+        Ok(v) => v,
+        Err(e) => return ("FAILED".to_string(), e),
+    };
+    let resolved: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(iter) => iter.collect(),
+        Err(e) => return ("FAILED".to_string(), format!("Gagal resolve DNS '{}': {}", host, e)),
+    };
+    if resolved.is_empty() {
+        return ("FAILED".to_string(), format!("DNS '{}' tidak menghasilkan alamat IP", host));
+    }
+    for sa in &resolved {
+        if crate::modules::files::is_ssrf_blocked_ip(sa.ip()) {
+            return (
+                "FAILED".to_string(),
+                format!("Tujuan '{}' mengarah ke IP terlarang {} (anti-SSRF)", host, sa.ip()),
+            );
+        }
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&host, resolved[0])
         .no_proxy()
         .build()
     {
@@ -623,9 +641,9 @@ async fn run_preset_http_ping(cfg: &serde_json::Value) -> (String, String) {
     };
     let start = Instant::now();
     let req = if method == "POST" {
-        client.post(url)
+        client.post(parsed)
     } else {
-        client.get(url)
+        client.get(parsed)
     };
     match req.send().await {
         Ok(resp) => {
@@ -735,12 +753,20 @@ pub async fn execute_job(db: &Database, app_cfg: &LembaraConfig, job: &CronJob) 
         "free_cache" => run_preset_free_cache().await,
         _ => {
             #[cfg(target_os = "linux")]
-            let fut = Command::new("/bin/sh").args(["-c", &job.command]).output();
+            let mut cmd = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &job.command]).kill_on_drop(true);
+                c
+            };
 
             #[cfg(not(target_os = "linux"))]
-            let fut = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &job.command])
-                .output();
+            let mut cmd = {
+                let mut c = Command::new("powershell");
+                c.args(["-NoProfile", "-Command", &job.command]).kill_on_drop(true);
+                c
+            };
+
+            let fut = cmd.output();
 
             match tokio::time::timeout(Duration::from_secs(300), fut).await {
                 Ok(Ok(out)) => {

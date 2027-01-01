@@ -98,8 +98,8 @@ pub(super) async fn nginx_vhost_read(
     jar: CookieJar,
     Query(q): Query<VhostFileQuery>,
 ) -> impl IntoResponse {
-    if extract_claims(&jar, &state).is_none() {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    if let Err(resp) = require_admin(&jar, &state) {
+        return resp;
     }
     match nginx::read_vhost_raw(&q.file) {
         Ok(content) => Json(serde_json::json!({ "file": q.file, "content": content })).into_response(),

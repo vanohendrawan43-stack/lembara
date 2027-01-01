@@ -130,9 +130,15 @@ pub fn detect_linux_asset_name() -> Result<&'static str, String> {
     }
 }
 
-pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+/// Parses `(major, minor, patch, pre_release_opt)` so `2.0.1-rc1 < 2.0.1` (BUG-13).
+pub fn parse_semver_full(v: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let cleaned = v.trim().trim_start_matches('v').trim_start_matches('V');
-    let core = cleaned.split(['-', '+']).next()?;
+    let without_build = cleaned.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.trim().is_empty() => (c, Some(p.trim().to_string())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major: u64 = parts.next()?.parse().ok()?;
     let minor: u64 = parts.next()?.parse().ok()?;
@@ -140,13 +146,30 @@ pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some((major, minor, patch, pre))
+}
+
+#[cfg(test)]
+pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(v).map(|(maj, min, pat, _)| (maj, min, pat))
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(c), Some(l)) => l > c,
-        _ => false,
+    let (Some((cmaj, cmin, cpat, cpre)), Some((lmaj, lmin, lpat, lpre))) =
+        (parse_semver_full(current), parse_semver_full(latest))
+    else {
+        return false;
+    };
+    match (lmaj, lmin, lpat).cmp(&(cmaj, cmin, cpat)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (cpre, lpre) {
+            // Stable release (None) is newer than a pre-release (Some) of the same version
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => false,
+            (Some(cp), Some(lp)) => lp > cp,
+        },
     }
 }
 
@@ -447,7 +470,11 @@ pub async fn apply_self_update(
                 format!("Gagal menulis file sementara: {}", e)
             })?;
         }
-        file.flush().await.map_err(|e| e.to_string())?;
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_bin);
+            return Err(format!("Gagal flush file sementara update: {}", e));
+        }
         drop(file);
 
         // 4. Mandatory constant-time SHA-256 verification
@@ -546,6 +573,10 @@ mod tests {
         assert!(!is_newer_version("v2.0.0", "2.0.0"));
         assert!(is_newer_version("2.0.9", "v2.1.0"));
         assert!(!is_newer_version("2.1.0", "v2.0.9"));
+        // Pre-release ordering (BUG-13): 2.0.1-rc1 < 2.0.1
+        assert!(is_newer_version("2.0.1-rc1", "v2.0.1"));
+        assert!(!is_newer_version("2.0.1", "v2.0.1-rc1"));
+        assert!(is_newer_version("2.0.1-rc1", "v2.0.1-rc2"));
     }
 
     #[test]

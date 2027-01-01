@@ -272,18 +272,54 @@ pub fn create_directory(raw_path: &str) -> Result<String, String> {
     Ok(p.to_string_lossy().to_string())
 }
 
+/// Resolves the parent directory canonically while preserving the final path component
+/// so symlinks (including broken symlinks) are operated on themselves rather than their target (BUG-07).
+fn resolve_entry_preserving_symlink(raw_path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(raw_path.trim());
+    if p.as_os_str().is_empty() || has_parent_traversal(&p) {
+        return Err("Path target tidak valid".to_string());
+    }
+    let name = p
+        .file_name()
+        .ok_or_else(|| "Tidak diizinkan menghapus direktori root".to_string())?;
+    let parent = p
+        .parent()
+        .filter(|par| !par.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("Direktori induk tidak ditemukan: {}", e))?;
+    let target = canon_parent.join(name);
+    if fs::symlink_metadata(&target).is_err() {
+        return Err(format!("Target tidak ditemukan: {}", raw_path));
+    }
+    Ok(target)
+}
+
 pub fn delete_entry(raw_path: &str) -> Result<String, String> {
-    let canonical =
-        fs::canonicalize(raw_path).map_err(|e| format!("Target tidak ditemukan: {}", e))?;
-    if is_protected_system_path(&canonical) {
+    let target = resolve_entry_preserving_symlink(raw_path)?;
+    if is_protected_system_path(&target) {
         return Err("Tidak diizinkan menghapus direktori sistem kritis".to_string());
     }
-    if canonical.is_dir() {
-        fs::remove_dir_all(&canonical).map_err(|e| format!("Gagal menghapus folder: {}", e))?;
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|e| format!("Target tidak ditemukan: {}", e))?;
+    if meta.file_type().is_symlink() {
+        // Remove only the symlink itself — never follow into the target directory!
+        #[cfg(windows)]
+        {
+            fs::remove_file(&target)
+                .or_else(|_| fs::remove_dir(&target))
+                .map_err(|e| format!("Gagal menghapus symlink: {}", e))?;
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(&target).map_err(|e| format!("Gagal menghapus symlink: {}", e))?;
+        }
+    } else if meta.is_dir() {
+        fs::remove_dir_all(&target).map_err(|e| format!("Gagal menghapus folder: {}", e))?;
     } else {
-        fs::remove_file(&canonical).map_err(|e| format!("Gagal menghapus file: {}", e))?;
+        fs::remove_file(&target).map_err(|e| format!("Gagal menghapus file: {}", e))?;
     }
-    Ok(canonical.to_string_lossy().to_string())
+    Ok(target.to_string_lossy().to_string())
 }
 
 pub fn chmod_entry(raw_path: &str, mode_str: &str) -> Result<String, String> {
@@ -330,7 +366,7 @@ pub async fn compress_entry(raw_path: &str) -> Result<String, String> {
     let archive_path = parent.join(&archive_name);
 
     let out = Command::new("tar")
-        .args(["-czf", &archive_name, "--", &name])
+        .args(["--force-local", "-czf", &archive_name, "--", &name])
         .current_dir(parent)
         .output()
         .await
@@ -400,6 +436,28 @@ pub fn validate_symlink_target(entry_path: &str, link_target: &str) -> Result<()
     Ok(())
 }
 
+fn extract_after_n_tokens(line: &str, n: usize) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut tokens = 0usize;
+    while i < bytes.len() && tokens < n {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return "";
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &line[i..]
+}
+
 pub fn validate_tar_listing(stdout: &str) -> Result<(), String> {
     let mut count: usize = 0;
     let mut total_bytes: u64 = 0;
@@ -418,11 +476,7 @@ pub fn validate_tar_listing(stdout: &str) -> Result<(), String> {
         let size_str = iter.next().unwrap_or("0");
         let _date = iter.next();
         let _time = iter.next();
-        let rest_start = line
-            .splitn(6, char::is_whitespace)
-            .nth(5)
-            .map(str::trim_start)
-            .unwrap_or("");
+        let rest_start = extract_after_n_tokens(line, 5);
         if rest_start.is_empty() {
             continue;
         }
@@ -501,7 +555,7 @@ pub async fn extract_archive(raw_path: &str) -> Result<String, String> {
 
     let out = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let inspect = Command::new("tar")
-            .args(["-tvzf", &canon_str])
+            .args(["--force-local", "-tvzf", &canon_str])
             .output()
             .await
             .map_err(|e| format!("Gagal memeriksa isi arsip tar: {}", e))?;
@@ -511,7 +565,16 @@ pub async fn extract_archive(raw_path: &str) -> Result<String, String> {
         validate_tar_listing(&String::from_utf8_lossy(&inspect.stdout))?;
 
         Command::new("tar")
-            .args(["-xzf", &canon_str, "-C", &parent_str])
+            .args([
+                "--force-local",
+                "--no-absolute-names",
+                "--no-same-owner",
+                "--no-same-permissions",
+                "-xzf",
+                &canon_str,
+                "-C",
+                &parent_str,
+            ])
             .output()
             .await
             .map_err(|e| format!("Gagal menjalankan tar: {}", e))?
@@ -667,8 +730,7 @@ pub fn move_to_trash(
     raw_path: &str,
     deleted_by: &str,
 ) -> Result<TrashItem, String> {
-    let canonical =
-        fs::canonicalize(raw_path).map_err(|e| format!("Target tidak ditemukan: {}", e))?;
+    let canonical = resolve_entry_preserving_symlink(raw_path)?;
     if is_protected_system_path(&canonical) {
         return Err("Tidak diizinkan menghapus direktori sistem kritis".to_string());
     }
@@ -1159,11 +1221,15 @@ pub fn search_files(raw_dir: &str, query: &str, search_content: bool) -> Result<
 pub fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
             v4.is_loopback()
+                || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || is_cgnat
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -1171,7 +1237,12 @@ pub fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
             }
             let seg0 = v6.segments()[0];
             let is_link_local_v6 = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local_v6
+            let is_ula_v6 = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local_v6
+                || is_ula_v6
         }
     }
 }
@@ -1210,12 +1281,6 @@ pub async fn remote_download_file(
     url_str: &str,
     filename_opt: Option<&str>,
 ) -> Result<(String, u64), String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client: {}", e))?;
-
     let mut current_url = url_str.trim().to_string();
     let mut final_resp = None;
 
@@ -1237,8 +1302,15 @@ pub async fn remote_download_file(
                 ));
             }
         }
+        let pinned_sa = resolved[0];
+        let hop_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(&host, pinned_sa)
+            .build()
+            .map_err(|e| format!("Gagal membuat HTTP client: {}", e))?;
 
-        let resp = client
+        let resp = hop_client
             .get(parsed.clone())
             .send()
             .await
@@ -1403,6 +1475,12 @@ mod tests {
         let bomb_tar = "-rw-r--r-- root/root 600000000 2026-12-30 10:00 huge.bin\n";
         assert!(validate_tar_listing(bomb_tar).is_err());
 
+        // Real GNU tar multi-space aligned output with absolute path MUST be rejected (SEC-01)
+        let gnu_tar_abs = "-rw-r--r-- root/root       100 2026-12-30 10:00 /etc/cron.d/pwn\n";
+        assert!(validate_tar_listing(gnu_tar_abs).is_err());
+        let gnu_tar_spaced_safe = "-rw-r--r-- root/root      4096 2026-12-30 10:00 app/my file.txt\n";
+        assert!(validate_tar_listing(gnu_tar_spaced_safe).is_ok());
+
         let ok_zip = "-rw-r--r--  3.0 unx     2048 tx defN 26-Dec-30 10:00 site/app.js\n";
         assert!(validate_zip_listing(ok_zip).is_ok());
 
@@ -1490,6 +1568,9 @@ mod tests {
     fn test_anti_ssrf_remote_url_and_ip() {
         assert!(is_ssrf_blocked_ip("127.0.0.1".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("10.0.0.5".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("172.16.0.1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("192.168.1.67".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("::1".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("fe80::1".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("::ffff:127.0.0.1".parse().unwrap()));
@@ -1501,5 +1582,38 @@ mod tests {
         assert!(validate_remote_url_host("http://[::1]:8443/").is_err());
         assert!(validate_remote_url_host("file:///etc/passwd").is_err());
         assert!(validate_remote_url_host("https://example.com/release.tar.gz").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_entry_preserving_symlink_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!("lembara_sym_test_{}", rand::random::<u64>()));
+        fs::create_dir_all(&base).unwrap();
+        let sample = base.join("real.txt");
+        fs::write(&sample, "keep").unwrap();
+
+        let resolved = resolve_entry_preserving_symlink(&sample.to_string_lossy()).unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "real.txt");
+        assert!(resolve_entry_preserving_symlink(&format!("{}/../etc", base.display())).is_err());
+        assert!(delete_entry(&sample.to_string_lossy()).is_ok());
+        assert!(!sample.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target_dir = base.join("important_dir");
+            fs::create_dir_all(&target_dir).unwrap();
+            let link = base.join("current_link");
+            symlink(&target_dir, &link).unwrap();
+            assert!(delete_entry(&link.to_string_lossy()).is_ok());
+            assert!(!link.exists());
+            assert!(target_dir.exists(), "deleting symlink must NOT delete target directory");
+
+            let broken = base.join("broken_link");
+            symlink(base.join("nonexistent_target"), &broken).unwrap();
+            assert!(delete_entry(&broken.to_string_lossy()).is_ok());
+            assert!(fs::symlink_metadata(&broken).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

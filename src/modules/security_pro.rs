@@ -5,7 +5,23 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 const WAF_CONFIG_KEY: &str = "nginx_waf_config";
-pub const WAF_INCLUDE_DIRECTIVE: &str = "include /etc/nginx/lembara-waf-rules.conf;";
+
+pub fn detect_waf_paths() -> (std::path::PathBuf, std::path::PathBuf, String) {
+    use std::path::{Path, PathBuf};
+    if Path::new("/www/server/nginx/conf/nginx.conf").is_file()
+        && !Path::new("/etc/nginx/conf.d").is_dir()
+    {
+        let http_p = PathBuf::from("/www/server/nginx/conf/lembara-waf-http.conf");
+        let srv_p = PathBuf::from("/www/server/nginx/conf/lembara-waf-rules.conf");
+        let dir = format!("include {};", srv_p.display());
+        (http_p, srv_p, dir)
+    } else {
+        let http_p = PathBuf::from("/etc/nginx/conf.d/lembara-waf-http.conf");
+        let srv_p = PathBuf::from("/etc/nginx/lembara-waf-rules.conf");
+        let dir = format!("include {};", srv_p.display());
+        (http_p, srv_p, dir)
+    }
+}
 
 fn default_rate() -> u32 {
     20
@@ -187,11 +203,12 @@ pub fn get_waf_view(db: &Database) -> WafConfigView {
     let config = load_waf_config(db);
     let (http_snippet, server_snippet) =
         generate_waf_snippets(&config).unwrap_or_else(|_| (String::new(), String::new()));
+    let (_, _, include_directive) = detect_waf_paths();
     WafConfigView {
         config,
         http_snippet,
         server_snippet,
-        include_directive: WAF_INCLUDE_DIRECTIVE.to_string(),
+        include_directive,
     }
 }
 
@@ -213,57 +230,65 @@ pub async fn apply_waf_config(db: &Database, mut cfg: NginxWafConfig) -> Result<
 
     let (http_snippet, server_snippet) = generate_waf_snippets(&cfg)?;
 
+    let (http_path, srv_path, include_directive) = detect_waf_paths();
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&http_path, &srv_path);
+
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
         use tokio::process::Command;
 
-        let http_path = Path::new("/etc/nginx/conf.d/lembara-waf-http.conf");
-        let srv_path = Path::new("/etc/nginx/lembara-waf-rules.conf");
-
-        let old_http = std::fs::read_to_string(http_path).ok();
-        let old_srv = std::fs::read_to_string(srv_path).ok();
+        let old_http = std::fs::read_to_string(&http_path).ok();
+        let old_srv = std::fs::read_to_string(&srv_path).ok();
 
         if let Some(parent) = http_path.parent() {
             let _ = std::fs::create_dir_all(parent);
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
         }
 
-        std::fs::write(http_path, &http_snippet)
+        std::fs::write(&http_path, &http_snippet)
             .map_err(|e| format!("Gagal menulis {}: {}", http_path.display(), e))?;
-        let _ = std::fs::set_permissions(http_path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&http_path, std::fs::Permissions::from_mode(0o644));
 
-        std::fs::write(srv_path, &server_snippet)
+        std::fs::write(&srv_path, &server_snippet)
             .map_err(|e| format!("Gagal menulis {}: {}", srv_path.display(), e))?;
-        let _ = std::fs::set_permissions(srv_path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&srv_path, std::fs::Permissions::from_mode(0o644));
+
+        let rollback = || {
+            match &old_http {
+                Some(c) => {
+                    let _ = std::fs::write(&http_path, c);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&http_path);
+                }
+            }
+            match &old_srv {
+                Some(c) => {
+                    let _ = std::fs::write(&srv_path, c);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&srv_path);
+                }
+            }
+        };
 
         let nginx_bin = crate::modules::nginx::detect_nginx_bin()
             .unwrap_or_else(|| "nginx".to_string());
-        if let Ok(test_out) = Command::new(&nginx_bin).arg("-t").output().await {
-            if !test_out.status.success() {
-                // Auto-rollback
-                match old_http {
-                    Some(c) => {
-                        let _ = std::fs::write(http_path, c);
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(http_path);
-                    }
-                }
-                match old_srv {
-                    Some(c) => {
-                        let _ = std::fs::write(srv_path, c);
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(srv_path);
-                    }
-                }
-                let stderr = String::from_utf8_lossy(&test_out.stderr).trim().to_string();
-                return Err(format!("nginx -t gagal (auto-rollback dilakukan): {}", stderr));
+        let test_out = match Command::new(&nginx_bin).arg("-t").output().await {
+            Ok(o) => o,
+            Err(e) => {
+                rollback();
+                return Err(format!("Gagal menjalankan '{} -t' (auto-rollback dilakukan): {}", nginx_bin, e));
             }
-            let _ = Command::new(&nginx_bin).args(["-s", "reload"]).output().await;
+        };
+        if !test_out.status.success() {
+            rollback();
+            let stderr = String::from_utf8_lossy(&test_out.stderr).trim().to_string();
+            return Err(format!("nginx -t gagal (auto-rollback dilakukan): {}", stderr));
         }
+        let _ = Command::new(&nginx_bin).args(["-s", "reload"]).output().await;
     }
 
     let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
@@ -272,7 +297,7 @@ pub async fn apply_waf_config(db: &Database, mut cfg: NginxWafConfig) -> Result<
         config: cfg,
         http_snippet,
         server_snippet,
-        include_directive: WAF_INCLUDE_DIRECTIVE.to_string(),
+        include_directive,
     })
 }
 
@@ -617,16 +642,22 @@ pub async fn apply_tamper_lock(
         use std::path::Path;
         use tokio::process::Command;
 
-        if !Path::new(&valid_root).is_dir() {
-            return Err(format!("Direktori '{}' tidak ditemukan", valid_root));
+        // Canonicalize to prevent symlink escape (e.g. /www/wwwroot/evil -> /etc) (BUG-09)
+        let canon = std::fs::canonicalize(&valid_root)
+            .map_err(|_| format!("Direktori '{}' tidak ditemukan", valid_root))?;
+        let canon_str = canon.to_string_lossy().to_string();
+        let safe_canon = validate_tamper_root_path(&canon_str)?;
+        if !Path::new(&safe_canon).is_dir() {
+            return Err(format!("Direktori '{}' tidak valid", safe_canon));
         }
 
         let flag = if lock { "+i" } else { "-i" };
-        let out = Command::new("chattr")
-            .args(["-R", flag, &valid_root])
+        // Use `find ! -type l` so symlinks (e.g. Laravel public/storage, node_modules/.bin) do not cause chattr -R to fail
+        let out = Command::new("find")
+            .args([&safe_canon, "!", "-type", "l", "-exec", "chattr", flag, "{}", "+"])
             .output()
             .await
-            .map_err(|e| format!("Gagal menjalankan chattr: {}", e))?;
+            .map_err(|e| format!("Gagal menjalankan find+chattr: {}", e))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("chattr {} gagal: {}", flag, err));
@@ -635,10 +666,10 @@ pub async fn apply_tamper_lock(
         if lock {
             let mut unlocked_subs = Vec::new();
             for sub in whitelist {
-                let sub_path = Path::new(&valid_root).join(sub);
+                let sub_path = Path::new(&safe_canon).join(sub);
                 if sub_path.exists() {
-                    let _ = Command::new("chattr")
-                        .args(["-R", "-i", &sub_path.to_string_lossy()])
+                    let _ = Command::new("find")
+                        .args([&sub_path.to_string_lossy(), "!", "-type", "l", "-exec", "chattr", "-i", "{}", "+"])
                         .output()
                         .await;
                     unlocked_subs.push(sub.as_str());
@@ -646,11 +677,11 @@ pub async fn apply_tamper_lock(
             }
             Ok(format!(
                 "Direktori '{}' dikunci immutable (+i). Whitelist tetap writable: [{}]",
-                valid_root,
+                safe_canon,
                 unlocked_subs.join(", ")
             ))
         } else {
-            Ok(format!("Kunci immutable (-i) dilepas pada '{}'", valid_root))
+            Ok(format!("Kunci immutable (-i) dilepas pada '{}'", safe_canon))
         }
     }
 }
@@ -737,8 +768,10 @@ pub async fn toggle_tamper_rule(
 pub async fn delete_tamper_rule(db: &Database, id: i64) -> Result<String, String> {
     let existing = get_tamper_rule(db, id)?
         .ok_or_else(|| "Aturan Tamper-Proof tidak ditemukan".to_string())?;
-    // Always unlock (-i) before removing from DB so filesystem is never left stranded locked!
-    let _ = apply_tamper_lock(&existing.root_path, &[], false).await;
+    // Always unlock (-i) before removing from DB; propagate error if path still exists so folder is never left stranded locked (BUG-09)
+    if existing.locked && std::path::Path::new(&existing.root_path).exists() {
+        apply_tamper_lock(&existing.root_path, &[], false).await?;
+    }
     db.with_conn(|conn| {
         conn.execute("DELETE FROM tamper_rules WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;

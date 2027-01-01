@@ -81,9 +81,9 @@
   .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   .muted { color: var(--muted); }
   .log-box {
-    background: #09090b; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; font-size: 12px; line-height: 1.5; height: 64vh; min-height: 360px;
-    overflow: auto; white-space: pre-wrap; color: #d4d4d8;
+    overflow: auto; white-space: pre-wrap; color: var(--code-text);
   }
   .alert-danger {
     padding: 9px 12px; border-radius: 7px; font-size: 12.5px; margin-bottom: 10px;

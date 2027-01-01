@@ -708,7 +708,7 @@
     padding: 6px 12px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
   }
   .vtab.active {
-    background: var(--bg-elev, #27272a); color: var(--text, #fafafa); border-color: var(--accent, #38bdf8);
+    background: var(--surface-2); color: var(--text); border-color: var(--accent, #38bdf8);
   }
   .stack { display: flex; flex-direction: column; gap: 14px; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
@@ -718,15 +718,15 @@
   .field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); }
   .muted { color: var(--muted); }
   .secret-box {
-    background: #09090b; border: 1px solid var(--border-strong); border-radius: 7px;
+    background: var(--code-bg); border: 1px solid var(--border-strong); border-radius: 7px;
     padding: 10px 12px; font-size: 14px; letter-spacing: 0.14em; color: #34d399; word-break: break-all;
   }
   .upd-box {
     padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);
   }
   .notes-box {
-    margin: 8px 0 0; padding: 10px; background: #09090b; border: 1px solid var(--border);
-    border-radius: 6px; font-size: 11.5px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: #d4d4d8;
+    margin: 8px 0 0; padding: 10px; background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 6px; font-size: 11.5px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: var(--code-text);
   }
   .alert-danger {
     padding: 9px 12px; border-radius: 7px; font-size: 12.5px; margin-bottom: 10px;

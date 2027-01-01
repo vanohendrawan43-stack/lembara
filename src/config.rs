@@ -17,6 +17,8 @@ pub struct LembaraConfig {
     pub vault_key: String,
     pub session_ttl_hours: i64,
     pub allow_ips: Vec<String>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(default = "default_node_token")]
     pub node_token: String,
     pub data_dir: PathBuf,
@@ -42,6 +44,7 @@ impl LembaraConfig {
             vault_key,
             session_ttl_hours: 12,
             allow_ips: vec![],
+            trusted_proxies: vec![],
             node_token: default_node_token(),
             data_dir,
         }
@@ -102,8 +105,36 @@ impl LembaraConfig {
         if self.allow_ips.is_empty() {
             return true;
         }
+        Self::ip_matches_list(ip, &self.allow_ips)
+    }
+
+    pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
+        if self.trusted_proxies.is_empty() {
+            return false;
+        }
+        Self::ip_matches_list(peer_ip, &self.trusted_proxies)
+    }
+
+    /// Returns client IP: uses `ConnectInfo` peer IP directly unless `trusted_proxies`
+    /// is configured AND `peer_ip` matches it, in which case the first valid IP from
+    /// `X-Forwarded-For` is returned (anti-spoofing by default).
+    pub fn effective_client_ip(&self, peer_ip: IpAddr, x_forwarded_for: Option<&str>) -> IpAddr {
+        if !self.is_trusted_proxy(peer_ip) {
+            return peer_ip;
+        }
+        if let Some(xff) = x_forwarded_for {
+            if let Some(first) = xff.split(',').next().map(str::trim) {
+                if let Ok(parsed) = first.parse::<IpAddr>() {
+                    return parsed;
+                }
+            }
+        }
+        peer_ip
+    }
+
+    fn ip_matches_list(ip: IpAddr, list: &[String]) -> bool {
         let ip_str = ip.to_string();
-        for rule in &self.allow_ips {
+        for rule in list {
             let rule = rule.trim();
             if rule == ip_str {
                 return true;
@@ -191,5 +222,20 @@ mod tests {
         // Legacy config without vault_key falls back to jwt_secret
         cfg.vault_key = String::new();
         assert_eq!(cfg.effective_vault_key(), cfg.jwt_secret);
+    }
+
+    #[test]
+    fn test_trusted_proxies_anti_spoofing() {
+        let mut cfg = LembaraConfig::default_with_dir(PathBuf::from("./tmp_test"));
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(cfg.effective_client_ip(peer, Some("203.0.113.99")), peer);
+
+        cfg.trusted_proxies = vec!["127.0.0.1".to_string()];
+        assert_eq!(
+            cfg.effective_client_ip(peer, Some("203.0.113.99, 10.0.0.1")),
+            "203.0.113.99".parse::<IpAddr>().unwrap()
+        );
+        let attacker: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(cfg.effective_client_ip(attacker, Some("10.0.0.1")), attacker);
     }
 }

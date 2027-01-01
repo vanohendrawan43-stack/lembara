@@ -10,7 +10,9 @@ WorkingDirectory=/var/lib/lembara
 ExecStart=/usr/local/bin/lembara --config /etc/lembara/lembara.toml --data-dir /var/lib/lembara serve
 Restart=always
 RestartSec=3
+MemoryHigh=200M
 MemoryMax=256M
+LimitNOFILE=65536
 NoNewPrivileges=false
 Environment=RUST_LOG=info
 
