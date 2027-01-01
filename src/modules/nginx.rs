@@ -490,6 +490,157 @@ pub async fn create_reverse_proxy(req: CreateProxyRequest) -> Result<String, Str
     }
 }
 
+pub fn inject_acme_challenge_location(conf: &str, webroot: &str) -> Result<String, String> {
+    if conf.contains(".well-known/acme-challenge") {
+        return Ok(conf.to_string());
+    }
+    let snippet = format!(
+        "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type text/plain;\n    }}\n",
+        webroot
+    );
+    if let Some(insert_at) = find_best_server_name_insert_pos(conf) {
+        let mut out = String::with_capacity(conf.len() + snippet.len());
+        out.push_str(&conf[..insert_at]);
+        out.push_str(&snippet);
+        out.push_str(&conf[insert_at..]);
+        return Ok(out);
+    }
+    Err("Format file vhost Nginx tidak valid (server_name tidak ditemukan)".to_string())
+}
+
+pub fn inject_ssl_directives(conf: &str, domain: &str) -> Result<String, String> {
+    if conf.contains("ssl_certificate ") {
+        return Ok(conf.to_string());
+    }
+    let snippet = format!(
+        "    listen 443 ssl;\n    ssl_certificate /etc/letsencrypt/live/{d}/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/{d}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;\n",
+        d = domain
+    );
+    if let Some(insert_at) = find_best_server_name_insert_pos(conf) {
+        let mut out = String::with_capacity(conf.len() + snippet.len());
+        out.push_str(&conf[..insert_at]);
+        out.push_str(&snippet);
+        out.push_str(&conf[insert_at..]);
+        return Ok(out);
+    }
+    Err("Format file vhost Nginx tidak valid (server_name tidak ditemukan)".to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn issue_ssl_webroot(domain: &str, email: &str) -> Result<String, String> {
+    let nginx_bin =
+        detect_nginx_bin().ok_or_else(|| "Binary nginx tidak ditemukan di server".to_string())?;
+    let vhost_dir = detect_vhost_dir()
+        .ok_or_else(|| "Direktori vhost nginx tidak ditemukan di server".to_string())?;
+
+    // Find vhost file for this domain (prefer `<domain>.conf`, fallback scan server_name)
+    let mut conf_path = vhost_dir.join(format!("{}.conf", domain));
+    if !conf_path.is_file() {
+        if let Ok(rd) = fs::read_dir(&vhost_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("conf") {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        let info = parse_vhost_info(&e.file_name().to_string_lossy(), &p, &raw);
+                        if info.server_names.iter().any(|s| s.eq_ignore_ascii_case(domain)) {
+                            conf_path = p;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !conf_path.is_file() {
+        return Err(format!(
+            "File vhost untuk domain '{}' tidak ditemukan di {}",
+            domain,
+            vhost_dir.display()
+        ));
+    }
+
+    let webroot = "/var/www/lembara-acme";
+    fs::create_dir_all(webroot).map_err(|e| format!("Gagal membuat {}: {}", webroot, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(webroot, fs::Permissions::from_mode(0o755));
+    }
+
+    let original_conf = fs::read_to_string(&conf_path)
+        .map_err(|e| format!("Gagal membaca vhost {}: {}", conf_path.display(), e))?;
+
+    // Step 1: Ensure `/.well-known/acme-challenge/` is served from webroot & reload Nginx
+    let acme_conf = inject_acme_challenge_location(&original_conf, webroot)?;
+    if acme_conf != original_conf {
+        fs::write(&conf_path, &acme_conf)
+            .map_err(|e| format!("Gagal menulis vhost ACME: {}", e))?;
+        let test = Command::new(&nginx_bin)
+            .arg("-t")
+            .output()
+            .await
+            .map_err(|e| format!("Gagal menjalankan nginx -t: {}", e))?;
+        if !test.status.success() {
+            let _ = fs::write(&conf_path, &original_conf);
+            return Err(format!(
+                "Validasi nginx -t gagal saat menyiapkan ACME webroot: {}",
+                String::from_utf8_lossy(&test.stderr).trim()
+            ));
+        }
+        let _ = Command::new(&nginx_bin).args(["-s", "reload"]).output().await;
+    }
+
+    // Step 2: Issue certificate via `certbot certonly --webroot` (zero dependency on python3-certbot-nginx!)
+    let out = Command::new("certbot")
+        .args([
+            "certonly",
+            "--webroot",
+            "-w",
+            webroot,
+            "-d",
+            domain,
+            "--non-interactive",
+            "--agree-tos",
+            "-m",
+            email,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("certbot tidak ditemukan atau gagal dijalankan: {}", e))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if !stderr.is_empty() { stderr } else { stdout });
+    }
+
+    // Step 3: Inject SSL directives into vhost, validate `nginx -t` with auto-rollback, and reload
+    let current_conf = fs::read_to_string(&conf_path).unwrap_or(acme_conf);
+    let ssl_conf = inject_ssl_directives(&current_conf, domain)?;
+    if ssl_conf != current_conf {
+        fs::write(&conf_path, &ssl_conf)
+            .map_err(|e| format!("Sertifikat terbit, tapi gagal menulis SSL ke vhost: {}", e))?;
+        let test = Command::new(&nginx_bin)
+            .arg("-t")
+            .output()
+            .await
+            .map_err(|e| format!("Gagal menjalankan nginx -t: {}", e))?;
+        if !test.status.success() {
+            let _ = fs::write(&conf_path, &current_conf);
+            return Err(format!(
+                "Sertifikat terbit, tapi nginx -t gagal saat pasang SSL (di-rollback): {}",
+                String::from_utf8_lossy(&test.stderr).trim()
+            ));
+        }
+        let _ = Command::new(&nginx_bin).args(["-s", "reload"]).output().await;
+    }
+
+    Ok(format!(
+        "SSL Let's Encrypt berhasil diterbitkan (webroot mode) & diaktifkan untuk {}",
+        domain
+    ))
+}
+
 pub async fn issue_ssl(domain: &str, email: &str) -> Result<String, String> {
     if !is_valid_domain(domain) {
         return Err("Domain tidak valid".to_string());
@@ -505,24 +656,36 @@ pub async fn issue_ssl(domain: &str, email: &str) -> Result<String, String> {
 
     #[cfg(target_os = "linux")]
     {
+        let dom = domain.trim();
+        let em = email.trim();
+
+        // On custom Nginx (/www/server/nginx), `python3-certbot-nginx` is not used — use webroot mode directly
+        if detect_nginx_bin().as_deref() == Some("/www/server/nginx/sbin/nginx") {
+            return issue_ssl_webroot(dom, em).await;
+        }
+
         let out = Command::new("certbot")
             .args([
                 "--nginx",
                 "-d",
-                domain.trim(),
+                dom,
                 "--non-interactive",
                 "--agree-tos",
                 "-m",
-                email.trim(),
+                em,
             ])
             .output()
             .await
             .map_err(|e| format!("certbot tidak ditemukan atau gagal dijalankan: {}", e))?;
 
         if out.status.success() {
-            Ok(format!("SSL Let's Encrypt berhasil diterbitkan untuk {}", domain.trim()))
+            Ok(format!("SSL Let's Encrypt berhasil diterbitkan untuk {}", dom))
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.contains("nginx plugin does not appear to be installed") {
+                return issue_ssl_webroot(dom, em).await;
+            }
+            Err(stderr)
         }
     }
 }
@@ -2203,5 +2366,25 @@ server {
             managed_pos > ssl_listen_pos,
             "managed block must be placed inside HTTPS 443 server block, not comment or HTTP 80 block"
         );
+    }
+
+    #[test]
+    fn test_webroot_acme_and_ssl_directive_injection() {
+        let base = "server {\n    listen 80;\n    server_name acs.bsoel.com;\n    location / {\n        proxy_pass http://127.0.0.1:7547;\n    }\n}\n";
+        let with_acme = inject_acme_challenge_location(base, "/var/www/lembara-acme").unwrap();
+        assert!(with_acme.contains("location ^~ /.well-known/acme-challenge/"));
+        assert!(with_acme.contains("root /var/www/lembara-acme;"));
+        // Idempotent second call
+        assert_eq!(
+            inject_acme_challenge_location(&with_acme, "/var/www/lembara-acme").unwrap(),
+            with_acme
+        );
+
+        let with_ssl = inject_ssl_directives(&with_acme, "acs.bsoel.com").unwrap();
+        assert!(with_ssl.contains("listen 443 ssl;"));
+        assert!(with_ssl.contains("/etc/letsencrypt/live/acs.bsoel.com/fullchain.pem;"));
+        assert!(with_ssl.contains("/etc/letsencrypt/live/acs.bsoel.com/privkey.pem;"));
+        // Idempotent second call
+        assert_eq!(inject_ssl_directives(&with_ssl, "acs.bsoel.com").unwrap(), with_ssl);
     }
 }
